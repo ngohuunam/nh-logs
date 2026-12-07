@@ -34,9 +34,15 @@ mod imp {
         id_quit: String,
     }
 
-    /// Icon 32×32 RGBA vẽ tay: vòng tròn accent #2563EB trên nền trong suốt,
-    /// chấm trắng giữa — đủ nhận diện, không cần file .ico ở V1.
+    /// Icon tray = logo nh-logs 256×256 (src/icon.rs — cùng bản raster với
+    /// icon cửa sổ; Windows tự thu nhỏ cho khay hệ thống). Giải mã fail thì
+    /// fallback vòng tròn accent #2563EB vẽ tay như bản đầu.
     fn make_icon() -> Option<Icon> {
+        if let Some((rgba, w, h)) = crate::icon::logo_rgba() {
+            if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
+                return Some(icon);
+            }
+        }
         let (w, h) = (32u32, 32u32);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         for y in 0..h {

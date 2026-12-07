@@ -16,6 +16,9 @@ eframe = { version = "0.29", default-features = false, features = ["glow", "wayl
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Giải mã PNG logo (assets/logo/nh-logs-256.png) sang RGBA cho icon cửa sổ +
+# tray — chỉ bật feature png, không kéo định dạng khác (xem src/icon.rs).
+image = { version = "0.25", default-features = false, features = ["png"] }
 # LƯU Ý export dialog: rfd ĐÃ THỬ cả 2 backend và đều không build được trong
 # môi trường VM này — gtk3 (thiếu gtk3-dev/pkg-config) và xdg-portal (crate
 # zbus lỗi compile 40 errors với toolchain hiện tại). Theo phương án dự phòng
@@ -26,6 +29,10 @@ serde_json = "1"
 # và runtime tray trên desktop thật thuộc NOT_VERIFIED — xem tray.rs).
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.19"
+
+# Gắn icon .ico vào exe Windows qua build.rs (winresource) — chỉ trên Windows.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 # Tối ưu kích thước + RAM tĩnh: opt "z" (ưu tiên size), LTO fat, 1 codegen-unit,
 # strip symbols, panic abort (bỏ unwinding tables). Không đổi hành vi/UI.

@@ -8,6 +8,7 @@ mod badge;
 mod config;
 mod fonts;
 mod format;
+mod icon;
 mod models;
 mod sse;
 mod toast;
@@ -22,6 +23,17 @@ fn main() {
         std::process::exit(run_self_test(&args));
     }
     let cfg = config::load();
+    // Icon cửa sổ = logo nh-logs (src/icon.rs); giải mã fail thì chạy không icon.
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 860.0])
+        .with_title("NH Logs");
+    if let Some((rgba, width, height)) = icon::logo_rgba() {
+        viewport = viewport.with_icon(eframe::egui::IconData {
+            rgba,
+            width,
+            height,
+        });
+    }
     // Chỉ renderer glow (không wgpu). Framebuffer tối thiểu: không MSAA
     // (chữ egui là texture đã khử răng cưa sẵn nên không đổi chất lượng text),
     // không depth/stencil buffer (UI 2D không dùng), vsync bật.
@@ -32,9 +44,7 @@ fn main() {
         stencil_buffer: 0,
         vsync: true,
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 860.0])
-            .with_title("NH Logs"),
+        viewport,
         ..Default::default()
     };
     let initial_cfg = cfg.clone();
