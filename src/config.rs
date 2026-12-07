@@ -1,0 +1,111 @@
+//! Cấu hình app — JSON đơn giản tại thư mục config của OS:
+//! Linux: `$XDG_CONFIG_HOME/nh-logs/config.json` hoặc `~/.config/nh-logs/config.json`
+//! Windows: `%APPDATA%\nh-logs\config.json`
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default = "default_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_page_size")]
+    pub page_size: i64,
+    /// "auto" | "light" | "dark"
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Chỉ đặt khi daemon bật NH_ADMIN_TOKEN. T-AUTH-2 CHƯA verify được cách
+    /// backend trích token nên trường này hiện KHÔNG được gửi đi (xem
+    /// M1-REPORT NOT_VERIFIED) — giữ trong config để khỏi phải thêm sau.
+    #[serde(default)]
+    pub admin_token: String,
+    /// Toast khi có final_error mới qua SSE (SPEC §9.1) — mặc định BẬT (D5).
+    #[serde(default = "default_true")]
+    pub toast_on_final_error: bool,
+    #[serde(default)]
+    pub start_in_tray: bool,
+    /// Chế độ xem gần nhất: "requests" | "turns" (SPEC §10 — nhớ, không hỏi lại).
+    #[serde(default = "default_view_mode")]
+    pub view_mode: String,
+    /// Preset khoảng gần nhất: "" | "1h" | "24h" | "7d" | "30d" | "60d".
+    #[serde(default)]
+    pub since_preset: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_view_mode() -> String {
+    "requests".to_string()
+}
+
+fn default_base_url() -> String {
+    "http://127.0.0.1:8000".to_string()
+}
+fn default_page_size() -> i64 {
+    50
+}
+fn default_theme() -> String {
+    "auto".to_string()
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            base_url: default_base_url(),
+            page_size: default_page_size(),
+            theme: default_theme(),
+            admin_token: String::new(),
+            toast_on_final_error: true,
+            start_in_tray: false,
+            view_mode: default_view_mode(),
+            since_preset: String::new(),
+        }
+    }
+}
+
+/// Thư mục export dự phòng (khi không có native save-dialog): <config>/exports.
+pub fn exports_dir() -> PathBuf {
+    config_dir().join("exports")
+}
+
+pub fn config_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("nh-logs");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("nh-logs");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config").join("nh-logs")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+/// Đọc config; thiếu file -> tạo file mặc định rồi trả mặc định.
+/// Lỗi parse -> dùng mặc định (không crash), giữ nguyên file lỗi.
+pub fn load() -> Config {
+    let path = config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => {
+            let cfg = Config::default();
+            let _ = save(&cfg);
+            cfg
+        }
+    }
+}
+
+pub fn save(cfg: &Config) -> std::io::Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let text = serde_json::to_string_pretty(cfg).unwrap_or_default();
+    std::fs::write(config_path(), text)
+}

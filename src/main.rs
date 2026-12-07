@@ -1,0 +1,329 @@
+//! nh-logs — app Rust native xem Logs NH Router (M1 spike).
+//! Chế độ thường: mở GUI egui. Chế độ `--self-test [base_url]`: chạy headless,
+//! gọi /health + /api/logs/requests rồi in kết quả, không mở GUI.
+
+mod api;
+mod app;
+mod badge;
+mod config;
+mod fonts;
+mod format;
+mod models;
+mod sse;
+mod toast;
+mod tray;
+mod wire;
+
+use api::{ApiClient, LogQuery};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--self-test") {
+        std::process::exit(run_self_test(&args));
+    }
+    let cfg = config::load();
+    // Chỉ renderer glow (không wgpu). Framebuffer tối thiểu: không MSAA
+    // (chữ egui là texture đã khử răng cưa sẵn nên không đổi chất lượng text),
+    // không depth/stencil buffer (UI 2D không dùng), vsync bật.
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        vsync: true,
+        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1440.0, 860.0])
+            .with_title("NH Logs"),
+        ..Default::default()
+    };
+    let initial_cfg = cfg.clone();
+    if let Err(e) = eframe::run_native(
+        "NH Logs",
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_fonts(fonts::definitions());
+            Ok(Box::new(app::NhLogsApp::new(initial_cfg.clone())))
+        }),
+    ) {
+        eprintln!("Không mở được GUI: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Bộ đếm case cho self-test mở rộng (M2–M4): in PASS/FAIL từng case,
+/// exit code != 0 nếu có bất kỳ case nào FAIL.
+struct CaseBook {
+    failures: u32,
+}
+
+impl CaseBook {
+    fn case(&mut self, name: &str, ok: bool, detail: &str) {
+        println!("CASE {name}: {} — {detail}", if ok { "PASS" } else { "FAIL" });
+        if !ok {
+            self.failures += 1;
+        }
+    }
+}
+
+/// Headless: verify đường API + parse + badge mà không cần màn hình.
+/// base_url lấy theo thứ tự: tham số sau --self-test > env NH_LOGS_BASE_URL > config.
+fn run_self_test(args: &[String]) -> i32 {
+    let pos = args.iter().position(|a| a == "--self-test").unwrap();
+    let base = args
+        .get(pos + 1)
+        .filter(|s| !s.starts_with("--"))
+        .cloned()
+        .or_else(|| std::env::var("NH_LOGS_BASE_URL").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| config::load().base_url);
+    println!("nh-logs --self-test · base_url={base}");
+    let mut book = CaseBook { failures: 0 };
+    let client = match ApiClient::new(&base) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("SELF-TEST FAIL: {e}");
+            return 1;
+        }
+    };
+    match client.health() {
+        Ok(h) => println!(
+            "health: status={} version={} routing_version={} active_streams={}",
+            h.status, h.version, h.routing_version, h.active_streams
+        ),
+        Err(e) => {
+            eprintln!("SELF-TEST FAIL health: {e}");
+            return 1;
+        }
+    }
+    let query = LogQuery {
+        page: 1,
+        page_size: 5,
+        ..Default::default()
+    };
+    let res = match client.log_requests(&query) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SELF-TEST FAIL logs: {e}");
+            return 1;
+        }
+    };
+    println!("logs: total={} items_returned={}", res.total, res.items.len());
+    println!(
+        "summary keys: {}",
+        res.summary.keys().cloned().collect::<Vec<_>>().join(", ")
+    );
+    if let Some(first) = res.items.first() {
+        let b = badge::error_stage_badge(
+            &first.outcome_category,
+            first.status_code,
+            first.final_error_class.as_deref(),
+            &first.final_error_message,
+        );
+        println!(
+            "first row: id={} outcome={} status={} badge={}",
+            first.request_id,
+            first.outcome_category,
+            first.status_code,
+            b.map(|x| x.label).unwrap_or_else(|| "(không có badge)".to_string())
+        );
+    }
+    // in badge của mọi dòng để đối chiếu nhanh bằng mắt
+    for (i, it) in res.items.iter().enumerate() {
+        let b = badge::error_stage_badge(
+            &it.outcome_category,
+            it.status_code,
+            it.final_error_class.as_deref(),
+            &it.final_error_message,
+        );
+        println!(
+            "row {}: {} outcome={} badge={}",
+            i + 1,
+            it.request_id,
+            it.outcome_category,
+            b.map(|x| x.label).unwrap_or_else(|| "(không có badge)".to_string())
+        );
+    }
+    book.case("m1-list-badges", res.items.len() == 5, "5 fixture M1 còn nguyên");
+
+    // ---- M2: chi tiết + diagnostics 2 dạng wire_shape ----
+    match client.request_detail_raw("req-stub-final-error") {
+        Ok((item, _raw)) => {
+            let ok = !item.attempts.is_empty() && item.status_code == 502;
+            book.case("m2-detail", ok, &format!("attempts={} status={}", item.attempts.len(), item.status_code));
+        }
+        Err(e) => book.case("m2-detail", false, &e),
+    }
+    match client.request_diagnostics("req-stub-final-error") {
+        Ok(d) => {
+            let w = wire::extract_wire(&d);
+            let ok = w.as_ref().map(|v| v.stages.len() == 4 && !v.anomalies.is_empty()).unwrap_or(false);
+            book.case(
+                "m2-diagnostics-object",
+                ok,
+                &format!("trace_id={:?} stages={} anomalies={}", d.trace_id, w.as_ref().map(|v| v.stages.len()).unwrap_or(0), w.as_ref().map(|v| v.anomalies.len()).unwrap_or(0)),
+            );
+        }
+        Err(e) => book.case("m2-diagnostics-object", false, &e),
+    }
+    match client.request_diagnostics("req-stub-recovered") {
+        Ok(d) => {
+            let w = wire::extract_wire(&d);
+            let ok = w.as_ref().map(|v| v.stages.len() == 4).unwrap_or(false);
+            book.case("m2-diagnostics-string", ok, "wire_shape dạng JSON string parse được");
+        }
+        Err(e) => book.case("m2-diagnostics-string", false, &e),
+    }
+
+    // ---- M3: turns + nạp đợt 10 ----
+    match client.log_turns(&LogQuery { page: 1, page_size: 50, ..Default::default() }) {
+        Ok(t) => {
+            book.case("m3-turns-list", !t.items.is_empty(), &format!("turns={}", t.items.len()));
+            if let Some(big) = t.items.iter().find(|x| x.request_count >= 25) {
+                let mut counts = Vec::new();
+                let mut total_cnt = 0i64;
+                for offset in [0i64, 10, 20] {
+                    match client.turn_requests(&big.session_id, &big.turn_id, offset, 10) {
+                        Ok(r) => {
+                            counts.push(r.items.len());
+                            total_cnt = r.turn_totals.cnt.unwrap_or(0);
+                        }
+                        Err(e) => {
+                            counts.clear();
+                            book.case("m3-turn-batch", false, &e);
+                            break;
+                        }
+                    }
+                }
+                if !counts.is_empty() {
+                    let ok = counts == vec![10, 10, 5] && total_cnt == 25;
+                    book.case("m3-turn-batch", ok, &format!("đợt={counts:?} turn_totals.cnt={total_cnt}"));
+                }
+            } else {
+                book.case("m3-turn-batch", false, "không có lượt ≥25 request trong fixture");
+            }
+        }
+        Err(e) => book.case("m3-turns-list", false, &e),
+    }
+
+    // ---- M3: tags round-trip (trên req-stub-ok để không đụng fixture khác) ----
+    let tag_rt = (|| -> Result<String, String> {
+        let before = client.tags_list()?;
+        if !before.iter().any(|t| t == "can-xem") {
+            return Err("tags list thiếu can-xem".into());
+        }
+        client.add_tag("req-stub-ok", "stub-tag")?;
+        let (after_add, _) = client.request_detail_raw("req-stub-ok")?;
+        if !after_add.tags.iter().any(|t| t.tag == "stub-tag") {
+            return Err("gắn tag xong chi tiết không có tag".into());
+        }
+        client.remove_tag("req-stub-ok", "stub-tag")?;
+        let (after_rm, _) = client.request_detail_raw("req-stub-ok")?;
+        if after_rm.tags.iter().any(|t| t.tag == "stub-tag") {
+            return Err("gỡ tag xong chi tiết vẫn còn tag".into());
+        }
+        Ok("list + add + verify + remove + verify".into())
+    })();
+    match tag_rt {
+        Ok(d) => book.case("m3-tags-roundtrip", true, &d),
+        Err(e) => book.case("m3-tags-roundtrip", false, &e),
+    }
+
+    // ---- M3: export 3 định dạng ----
+    for fmt in ["csv", "jsonl", "json"] {
+        match client.export(fmt, "requests", &query) {
+            Ok(bytes) => {
+                let head_ok = match fmt {
+                    "csv" => bytes.starts_with(b"request_id"),
+                    "json" => bytes.starts_with(b"[") || bytes.starts_with(b"{"),
+                    _ => bytes.starts_with(b"{"),
+                };
+                book.case(
+                    &format!("m3-export-{fmt}"),
+                    !bytes.is_empty() && head_ok,
+                    &format!("{} bytes", bytes.len()),
+                );
+            }
+            Err(e) => book.case(&format!("m3-export-{fmt}"), false, &e),
+        }
+    }
+
+    // ---- M4: SSE — ticket, connected + request_logged, server đóng ----
+    book.case("m4-sse", self_test_sse(&base), "connected + request_logged + đóng stream");
+
+    if book.failures == 0 {
+        println!("SELF-TEST OK");
+        0
+    } else {
+        eprintln!("SELF-TEST FAIL: {} case hỏng", book.failures);
+        1
+    }
+}
+
+/// SSE self-test: xin ticket, đọc stream ở thread riêng, chờ nhận đủ
+/// `connected` + `request_logged` và thấy stream đóng (để vòng reconnect
+/// ở app có cơ hội chạy). Timeout tổng 15s.
+fn self_test_sse(base: &str) -> bool {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let client = match ApiClient::new_sse(base) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let ticket = match client.sse_ticket() {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    let resp = match client.open_events(&ticket) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(resp);
+        let mut parser = sse::SseParser::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = tx.send("__CLOSED__".to_string());
+                    break;
+                }
+                Ok(_) => {
+                    if let Some(block) = parser.feed_line(line.trim_end_matches('\n')) {
+                        let _ = tx.send(block.event.clone());
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send("__CLOSED__".to_string());
+                    break;
+                }
+            }
+        }
+    });
+    let mut got_connected = false;
+    let mut got_logged = false;
+    let mut closed = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(ev) => {
+                if ev == "connected" {
+                    got_connected = true;
+                } else if ev == "request_logged" {
+                    got_logged = true;
+                } else if ev == "__CLOSED__" {
+                    closed = true;
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+        if got_connected && got_logged && closed {
+            break;
+        }
+    }
+    println!("sse detail: connected={got_connected} request_logged={got_logged} closed={closed}");
+    got_connected && got_logged && closed
+}

@@ -1,0 +1,2268 @@
+//! Giao diện egui — M1 (bảng Requests) + M2 (panel chi tiết + Wire) +
+//! M3 (Lượt/Tags/Export) + M4 (SSE LIVE, tray, toast, phím tắt).
+//! Mọi HTTP/SSE chạy ở thread nền qua mpsc — UI thread không bao giờ chặn
+//! chờ mạng; thread nền tự request_repaint khi có kết quả/sự kiện.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use eframe::egui::{self, Color32, RichText};
+
+use crate::api::{ApiClient, LogQuery};
+use crate::badge::{self, BadgeVariant, ChainVariant};
+use crate::config::Config;
+use crate::format;
+use crate::models::{
+    HealthResponse, LogDiagnosticsResponse, LogListResponse, LogRequestItem, LogTurnItem,
+    LogTurnListResponse, TurnRequestsResponse,
+};
+use crate::sse::{ConnState, SseEvent, SseMsg};
+use crate::toast::{ToastAction, ToastGrouper};
+use crate::tray::{TrayAction, TrayHandle};
+use crate::wire;
+
+pub enum Msg {
+    Health(Result<HealthResponse, String>),
+    Logs(Result<LogListResponse, String>),
+    Turns(Result<LogTurnListResponse, String>),
+    TurnChildren {
+        key: String,
+        offset: i64,
+        result: Result<TurnRequestsResponse, String>,
+    },
+    Detail {
+        id: String,
+        result: Result<(LogRequestItem, String), String>,
+    },
+    Diagnostics {
+        id: String,
+        result: Result<LogDiagnosticsResponse, String>,
+    },
+    TagsList(Vec<String>),
+    TagOp {
+        id: String,
+        result: Result<(), String>,
+    },
+    Export {
+        format: String,
+        result: Result<Vec<u8>, String>,
+    },
+    Sse(SseMsg),
+}
+
+const OUTCOMES: [(&str, &str); 5] = [
+    ("Tất cả", ""),
+    ("Thành công", "200"),
+    ("Đã cứu", "recovered"),
+    ("Lỗi cuối", "final_error"),
+    ("Cổng chặn", "gate_blocked_only"),
+];
+
+const ERROR_CLASSES: [&str; 8] = [
+    "",
+    "5xx",
+    "4xx",
+    "429",
+    "timeout",
+    "stream_error",
+    "ssrf_blocked",
+    "client_disconnected",
+];
+
+const SINCE_PRESETS: [(&str, &str, i64); 6] = [
+    ("Tất cả", "", 0),
+    ("1 giờ", "1h", 3600),
+    ("24 giờ", "24h", 86_400),
+    ("7 ngày", "7d", 7 * 86_400),
+    ("30 ngày", "30d", 30 * 86_400),
+    ("60 ngày", "60d", 60 * 86_400),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Requests,
+    Turns,
+}
+
+struct TurnChildren {
+    items: Vec<LogRequestItem>,
+    total: i64,
+    loading: bool,
+    error: Option<String>,
+}
+
+struct DetailPanel {
+    id: String,
+    detail: Option<LogRequestItem>,
+    raw_json: String,
+    diag: Option<LogDiagnosticsResponse>,
+    diag_failed: bool,
+    diag_loading: bool,
+    tag_input: String,
+    tag_error: Option<String>,
+}
+
+struct ToastCard {
+    id: u64,
+    title: String,
+    body: String,
+    request_id: Option<String>,
+}
+
+pub struct NhLogsApp {
+    cfg: Config,
+    mode: ViewMode,
+    // bộ lọc
+    q: String,
+    outcome: String,
+    leg_id: String,
+    cache_status: String,
+    request_type: String,
+    client_id: String,
+    error_class: String,
+    tag_filter: String,
+    since_preset: String,
+    // dữ liệu requests
+    page: i64,
+    page_size: i64,
+    total: i64,
+    summary: std::collections::BTreeMap<String, f64>,
+    items: Vec<LogRequestItem>,
+    selected: Option<usize>,
+    // dữ liệu turns
+    turns: Vec<LogTurnItem>,
+    turns_total: i64,
+    turns_summary: std::collections::BTreeMap<String, f64>,
+    turn_children: HashMap<String, TurnChildren>,
+    expanded_turn: Option<String>,
+    // trạng thái chung
+    health: Option<HealthResponse>,
+    health_error: Option<String>,
+    loading: bool,
+    error: Option<String>,
+    loaded_once: bool,
+    // chi tiết
+    panel: Option<DetailPanel>,
+    pending_diag: Option<(String, Result<LogDiagnosticsResponse, String>)>,
+    // tags
+    all_tags: Vec<String>,
+    // export
+    export_note: Option<String>,
+    exporting: bool,
+    // SSE / LIVE
+    live_on: bool,
+    paused: bool,
+    sse_state: ConnState,
+    sse_routing_version: Option<serde_json::Value>,
+    last_event_at: Option<Instant>,
+    new_rows: i64,
+    unseen_errors: i64,
+    sse_stop: Arc<AtomicBool>,
+    // toast
+    grouper: ToastGrouper,
+    toasts: Vec<ToastCard>,
+    next_toast_id: u64,
+    // native
+    tray: Option<TrayHandle>,
+    tray_tooltip_cache: String,
+    show_settings: bool,
+    theme_applied: bool,
+    started_hidden: bool,
+    // kênh
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    ctx_handle: Arc<Mutex<Option<egui::Context>>>,
+}
+
+fn now_epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn turn_key(t: &LogTurnItem) -> String {
+    format!("{}\u{1f}{}", t.session_id, t.turn_id)
+}
+
+/// Mở URL bằng trình duyệt mặc định của OS (không crate ngoài).
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+impl NhLogsApp {
+    pub fn new(cfg: Config) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mode = if cfg.view_mode == "turns" {
+            ViewMode::Turns
+        } else {
+            ViewMode::Requests
+        };
+        let since_preset = cfg.since_preset.clone();
+        let page_size = cfg.page_size;
+        let tray = crate::tray::create("NH Logs — đang kết nối…");
+        let mut app = Self {
+            cfg,
+            mode,
+            q: String::new(),
+            outcome: String::new(),
+            leg_id: String::new(),
+            cache_status: String::new(),
+            request_type: String::new(),
+            client_id: String::new(),
+            error_class: String::new(),
+            tag_filter: String::new(),
+            since_preset,
+            page: 1,
+            page_size,
+            total: 0,
+            summary: Default::default(),
+            items: Vec::new(),
+            selected: None,
+            turns: Vec::new(),
+            turns_total: 0,
+            turns_summary: Default::default(),
+            turn_children: HashMap::new(),
+            expanded_turn: None,
+            health: None,
+            health_error: None,
+            loading: false,
+            error: None,
+            loaded_once: false,
+            panel: None,
+            pending_diag: None,
+            all_tags: Vec::new(),
+            export_note: None,
+            exporting: false,
+            live_on: true,
+            paused: false,
+            sse_state: ConnState::Reconnecting,
+            sse_routing_version: None,
+            last_event_at: None,
+            new_rows: 0,
+            unseen_errors: 0,
+            sse_stop: Arc::new(AtomicBool::new(false)),
+            grouper: ToastGrouper::new(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            tray,
+            tray_tooltip_cache: String::new(),
+            show_settings: false,
+            theme_applied: false,
+            started_hidden: false,
+            tx,
+            rx,
+            ctx_handle: Arc::new(Mutex::new(None)),
+        };
+        app.start_load();
+        app.load_tags_list();
+        app.start_sse();
+        app
+    }
+
+    fn since_ts(&self) -> Option<f64> {
+        SINCE_PRESETS
+            .iter()
+            .find(|(_, v, _)| *v == self.since_preset)
+            .and_then(|(_, _, secs)| if *secs > 0 { Some(now_epoch() - *secs as f64) } else { None })
+    }
+
+    fn query(&self) -> LogQuery {
+        LogQuery {
+            page: self.page,
+            page_size: self.page_size,
+            q: self.q.clone(),
+            outcome: self.outcome.clone(),
+            leg_id: self.leg_id.clone(),
+            cache_status: self.cache_status.clone(),
+            request_type: self.request_type.clone(),
+            client_id: self.client_id.clone(),
+            tag: self.tag_filter.clone(),
+            error_class: self.error_class.clone(),
+            warning_code: String::new(),
+            trace_id: String::new(),
+            since_ts: self.since_ts(),
+        }
+    }
+
+    fn wake_ctx(&self) {
+        if let Ok(slot) = self.ctx_handle.lock() {
+            if let Some(ctx) = slot.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Tải /health + trang hiện tại (theo chế độ) ở thread nền.
+    fn start_load(&mut self) {
+        self.loading = true;
+        self.error = None;
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let query = self.query();
+        let mode = self.mode;
+        let ctx_handle = self.ctx_handle.clone();
+        std::thread::spawn(move || {
+            match ApiClient::new(&base) {
+                Ok(client) => {
+                    let _ = tx.send(Msg::Health(client.health()));
+                    match mode {
+                        ViewMode::Requests => {
+                            let _ = tx.send(Msg::Logs(client.log_requests(&query)));
+                        }
+                        ViewMode::Turns => {
+                            let _ = tx.send(Msg::Turns(client.log_turns(&query)));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::Health(Err(e.clone())));
+                    match mode {
+                        ViewMode::Requests => {
+                            let _ = tx.send(Msg::Logs(Err(e)));
+                        }
+                        ViewMode::Turns => {
+                            let _ = tx.send(Msg::Turns(Err(e)));
+                        }
+                    }
+                }
+            }
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn load_tags_list(&self) {
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        std::thread::spawn(move || {
+            if let Ok(client) = ApiClient::new(&base) {
+                if let Ok(tags) = client.tags_list() {
+                    let _ = tx.send(Msg::TagsList(tags));
+                }
+            }
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn apply_filter_change(&mut self) {
+        self.page = 1;
+        self.new_rows = 0;
+        self.start_load();
+    }
+
+    fn total_pages(&self) -> i64 {
+        if self.page_size <= 0 {
+            return 1;
+        }
+        let total = match self.mode {
+            ViewMode::Requests => self.total,
+            ViewMode::Turns => self.turns_total,
+        };
+        ((total + self.page_size - 1) / self.page_size).max(1)
+    }
+
+    // ---------- SSE ----------
+
+    fn start_sse(&mut self) {
+        self.sse_stop = Arc::new(AtomicBool::new(false));
+        let stop = self.sse_stop.clone();
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        // SseMsg -> Msg::Sse qua 1 thread chuyển tiếp nhỏ để giữ 1 kênh Msg.
+        let (stx, srx) = std::sync::mpsc::channel::<SseMsg>();
+        let mtx = tx.clone();
+        let mctx = ctx_handle.clone();
+        std::thread::spawn(move || {
+            while let Ok(m) = srx.recv() {
+                if mtx.send(Msg::Sse(m)).is_err() {
+                    break;
+                }
+                if let Ok(slot) = mctx.lock() {
+                    if let Some(ctx) = slot.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            crate::sse::run_sse_loop(base, stop, stx, ctx_handle);
+        });
+        self.sse_state = ConnState::Reconnecting;
+    }
+
+    fn stop_sse(&mut self) {
+        self.sse_stop.store(true, Ordering::Relaxed);
+    }
+
+    fn handle_sse(&mut self, msg: SseMsg) {
+        match msg {
+            SseMsg::State(s) => {
+                self.sse_state = s;
+            }
+            SseMsg::Event(ev) => {
+                self.last_event_at = Some(Instant::now());
+                self.sse_state = ConnState::Connected;
+                match ev {
+                    SseEvent::Connected => {}
+                    SseEvent::SnapshotReloaded => {}
+                    SseEvent::RoutingCommitted { routing_version } => {
+                        if !routing_version.is_null() {
+                            self.sse_routing_version = Some(routing_version);
+                        }
+                    }
+                    SseEvent::RequestLogged(item) => {
+                        if item.outcome_category == "final_error" {
+                            self.unseen_errors += 1;
+                            if self.live_on && self.cfg.toast_on_final_error {
+                                match self.grouper.feed(item.clone(), Instant::now()) {
+                                    Some(ToastAction::Single(it)) => {
+                                        let title = crate::toast::toast_title(&it);
+                                        let hops = badge::parse_hops(&it.path_summary, true);
+                                        self.push_toast(
+                                            title,
+                                            badge::path_display(&hops),
+                                            Some(it.request_id.clone()),
+                                        );
+                                    }
+                                    Some(ToastAction::Summary(n)) => {
+                                        self.push_toast(
+                                            "Nhiều request lỗi cuối".to_string(),
+                                            format!("{n} request lỗi cuối trong 30 giây gần nhất"),
+                                            None,
+                                        );
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        // Làm mới dữ liệu theo §8: LIVE bật + không tạm dừng +
+                        // trang 1 + không có ô tìm → tải lại trang 1; ngược
+                        // lại chỉ tăng bộ đếm pill.
+                        if self.live_on && !self.paused && self.page == 1 && self.q.trim().is_empty() {
+                            self.start_load();
+                        } else if self.live_on {
+                            self.new_rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_toast(&mut self, title: String, body: String, request_id: Option<String>) {
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toasts.push(ToastCard { id, title, body, request_id });
+        // Chống tràn: giữ tối đa 4 toast, bỏ cũ nhất.
+        while self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn conn_state_display(&self) -> ConnState {
+        crate::sse::derive_state(self.last_event_at, Instant::now(), self.sse_state)
+    }
+
+    // ---------- Chi tiết ----------
+
+    fn open_detail(&mut self, id: &str) {
+        self.unseen_errors = 0;
+        self.panel = Some(DetailPanel {
+            id: id.to_string(),
+            detail: None,
+            raw_json: String::new(),
+            diag: None,
+            diag_failed: false,
+            diag_loading: true,
+            tag_input: String::new(),
+            tag_error: None,
+        });
+        self.pending_diag = None;
+        // A4 + A5 song song (2 thread), đúng Promise.allSettled của Web UI.
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        let id_owned = id.to_string();
+        let id2 = id.to_string();
+        std::thread::spawn(move || {
+            let result = match ApiClient::new(&base) {
+                Ok(c) => c.request_detail_raw(&id_owned),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Msg::Detail { id: id_owned, result });
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+        let tx2 = self.tx.clone();
+        let base2 = self.cfg.base_url.clone();
+        let ctx2 = self.ctx_handle.clone();
+        std::thread::spawn(move || {
+            let result = match ApiClient::new(&base2) {
+                Ok(c) => c.request_diagnostics(&id2),
+                Err(e) => Err(e),
+            };
+            let _ = tx2.send(Msg::Diagnostics { id: id2, result });
+            if let Ok(slot) = ctx2.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn refresh_detail(&mut self, id: &str) {
+        // Sau khi gắn/gỡ tag: tải lại chi tiết (giữ panel đang mở).
+        if let Some(p) = &mut self.panel {
+            p.diag_loading = true;
+        }
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        let id_owned = id.to_string();
+        let id2 = id.to_string();
+        std::thread::spawn(move || {
+            let result = match ApiClient::new(&base) {
+                Ok(c) => c.request_detail_raw(&id_owned),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Msg::Detail { id: id_owned, result });
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+        let tx2 = self.tx.clone();
+        let base2 = self.cfg.base_url.clone();
+        let ctx2 = self.ctx_handle.clone();
+        std::thread::spawn(move || {
+            let result = match ApiClient::new(&base2) {
+                Ok(c) => c.request_diagnostics(&id2),
+                Err(e) => Err(e),
+            };
+            let _ = tx2.send(Msg::Diagnostics { id: id2, result });
+            if let Ok(slot) = ctx2.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn tag_op(&mut self, id: &str, tag: &str, add: bool) {
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        let (id_owned, tag_owned) = (id.to_string(), tag.to_string());
+        std::thread::spawn(move || {
+            let result = match ApiClient::new(&base) {
+                Ok(c) => {
+                    if add {
+                        c.add_tag(&id_owned, &tag_owned)
+                    } else {
+                        c.remove_tag(&id_owned, &tag_owned)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Msg::TagOp { id: id_owned, result });
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    // ---------- Lượt ----------
+
+    fn load_turn_children(&mut self, turn: &LogTurnItem, offset: i64) {
+        let key = turn_key(turn);
+        let entry = self.turn_children.entry(key.clone()).or_insert(TurnChildren {
+            items: Vec::new(),
+            total: turn.request_count,
+            loading: false,
+            error: None,
+        });
+        if entry.loading {
+            return;
+        }
+        entry.loading = true;
+        entry.error = None;
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        let (sid, tid) = (turn.session_id.clone(), turn.turn_id.clone());
+        std::thread::spawn(move || {
+            let result = match ApiClient::new(&base) {
+                Ok(c) => c.turn_requests(&sid, &tid, offset, 10),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Msg::TurnChildren { key, offset, result });
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    // ---------- Export ----------
+
+    fn start_export(&mut self, format: &str) {
+        if self.exporting {
+            return;
+        }
+        self.exporting = true;
+        self.export_note = None;
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        let query = self.query();
+        let view = match self.mode {
+            ViewMode::Requests => "requests",
+            ViewMode::Turns => "turns",
+        }
+        .to_string();
+        let fmt_owned = format.to_string();
+        std::thread::spawn(move || {
+            let result = match ApiClient::new(&base) {
+                Ok(c) => c.export(&fmt_owned, &view, &query),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Msg::Export { format: fmt_owned, result });
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn save_export(&mut self, format: &str, bytes: &[u8]) {
+        // Không có native save-dialog trong môi trường build này (rfd không
+        // build được — xem Cargo.toml): lưu vào <config>/exports/ + hiện
+        // đường dẫn (đúng phương án dự phòng của SPEC §3.2 A10).
+        let ext = match format {
+            "csv" => "csv",
+            "json" => "json",
+            _ => "jsonl",
+        };
+        let view = match self.mode {
+            ViewMode::Requests => "requests",
+            ViewMode::Turns => "turns",
+        };
+        let dir = crate::config::exports_dir();
+        let name = format!("nh-logs-{view}-{}.{ext}", now_epoch() as i64);
+        let path = dir.join(&name);
+        let note = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, bytes)) {
+            Ok(_) => format!(
+                "Đã lưu {} ({} dòng byte) vào {}",
+                name,
+                format::format_number(bytes.len() as i64),
+                path.display()
+            ),
+            Err(e) => format!("Lưu file xuất thất bại: {e}"),
+        };
+        self.export_note = Some(note);
+    }
+
+    fn set_mode(&mut self, mode: ViewMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.cfg.view_mode = match mode {
+                ViewMode::Requests => "requests",
+                ViewMode::Turns => "turns",
+            }
+            .to_string();
+            let _ = crate::config::save(&self.cfg);
+            self.apply_filter_change();
+        }
+    }
+}
+
+fn variant_colors(v: BadgeVariant, dark: bool) -> (Color32, Color32) {
+    // (nền, chữ) — port tokens.css SPEC §11
+    match (v, dark) {
+        (BadgeVariant::Error, false) => (Color32::from_rgb(0xFE, 0xF2, 0xF2), Color32::from_rgb(0xB9, 0x1C, 0x1C)),
+        (BadgeVariant::Error, true) => (Color32::from_rgb(0x2A, 0x12, 0x15), Color32::from_rgb(0xF8, 0x71, 0x71)),
+        (BadgeVariant::Warning, false) => (Color32::from_rgb(0xFF, 0xFB, 0xEB), Color32::from_rgb(0x92, 0x40, 0x0E)),
+        (BadgeVariant::Warning, true) => (Color32::from_rgb(0x2A, 0x1F, 0x08), Color32::from_rgb(0xFC, 0xD3, 0x4D)),
+        (BadgeVariant::Info, false) => (Color32::from_rgb(0xEF, 0xF6, 0xFF), Color32::from_rgb(0x1E, 0x40, 0xAF)),
+        (BadgeVariant::Info, true) => (Color32::from_rgb(0x0B, 0x1E, 0x3A), Color32::from_rgb(0x93, 0xC5, 0xFD)),
+        (BadgeVariant::Success, false) => (Color32::from_rgb(0xEC, 0xFD, 0xF5), Color32::from_rgb(0x04, 0x78, 0x57)),
+        (BadgeVariant::Success, true) => (Color32::from_rgb(0x05, 0x2E, 0x22), Color32::from_rgb(0x34, 0xD3, 0x99)),
+        (BadgeVariant::Neutral, _) => (Color32::from_rgb(0xF1, 0xF5, 0xF9), Color32::from_rgb(0x47, 0x55, 0x69)),
+    }
+}
+
+fn badge_ui(ui: &mut egui::Ui, label: &str, variant: BadgeVariant, title: &str) {
+    let dark = ui.visuals().dark_mode;
+    let (bg, fg) = variant_colors(variant, dark);
+    let resp = egui::Frame::none()
+        .fill(bg)
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(11.0).color(fg));
+        })
+        .response;
+    if !title.is_empty() {
+        resp.on_hover_text(title);
+    }
+}
+
+/// Chip tag có màu theo bảng 8 màu cố định (SPEC §6.5 — backend trả color_index
+/// qua thứ tự; ở đây suy từ hash ký tự để ổn định giữa các lần chạy).
+fn tag_chip_colors(tag: &str, dark: bool) -> (Color32, Color32) {
+    const LIGHT: [(u8, u8, u8); 8] = [
+        (0xEF, 0xF6, 0xFF), (0xEC, 0xFD, 0xF5), (0xFF, 0xFB, 0xEB), (0xFE, 0xF2, 0xF2),
+        (0xED, 0xE9, 0xFE), (0xFC, 0xE7, 0xF3), (0xF0, 0xFD, 0xFA), (0xF1, 0xF5, 0xF9),
+    ];
+    const DARK: [(u8, u8, u8); 8] = [
+        (0x0B, 0x1E, 0x3A), (0x05, 0x2E, 0x22), (0x2A, 0x1F, 0x08), (0x2A, 0x12, 0x15),
+        (0x2E, 0x10, 0x65), (0x50, 0x07, 0x24), (0x0B, 0x24, 0x22), (0x1E, 0x29, 0x3B),
+    ];
+    let idx = tag.bytes().fold(0usize, |a, b| (a * 31 + b as usize) % 8);
+    let bg = if dark { DARK[idx] } else { LIGHT[idx] };
+    (Color32::from_rgb(bg.0, bg.1, bg.2), if dark { Color32::from_rgb(0xCB, 0xD5, 0xE1) } else { Color32::from_rgb(0x33, 0x41, 0x55) })
+}
+
+fn chain_colors(v: ChainVariant, dark: bool) -> (Color32, Color32) {
+    // SPEC §11: nền/chữ theo loại (light | dark)
+    match (v, dark) {
+        (ChainVariant::Text, false) => (Color32::from_rgb(0xDB, 0xEA, 0xFE), Color32::from_rgb(0x1D, 0x4E, 0xD8)),
+        (ChainVariant::Text, true) => (Color32::from_rgb(0x17, 0x25, 0x54), Color32::from_rgb(0x93, 0xC5, 0xFD)),
+        (ChainVariant::Vision, false) => (Color32::from_rgb(0xED, 0xE9, 0xFE), Color32::from_rgb(0x6D, 0x28, 0xD9)),
+        (ChainVariant::Vision, true) => (Color32::from_rgb(0x2E, 0x10, 0x65), Color32::from_rgb(0xC4, 0xB5, 0xFD)),
+        (ChainVariant::Image, false) => (Color32::from_rgb(0xFC, 0xE7, 0xF3), Color32::from_rgb(0xBE, 0x18, 0x5D)),
+        (ChainVariant::Image, true) => (Color32::from_rgb(0x50, 0x07, 0x24), Color32::from_rgb(0xF9, 0xA8, 0xD4)),
+        (ChainVariant::Video, false) => (Color32::from_rgb(0xFE, 0xF3, 0xC7), Color32::from_rgb(0xB4, 0x53, 0x09)),
+        (ChainVariant::Video, true) => (Color32::from_rgb(0x45, 0x1A, 0x03), Color32::from_rgb(0xFC, 0xD3, 0x4D)),
+    }
+}
+
+fn chain_badge(ui: &mut egui::Ui, request_type: &str) {
+    let dark = ui.visuals().dark_mode;
+    let v = badge::chain_variant(request_type);
+    let (bg, fg) = chain_colors(v, dark);
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(badge::chain_label(request_type)).size(11.0).color(fg));
+        });
+}
+
+/// Rút gọn giao thức kiểu shortProto của format-vi.ts (bản đơn giản từ M1).
+fn short_proto(proto: Option<&str>) -> String {
+    let k = proto.unwrap_or("").trim().to_lowercase();
+    match k.as_str() {
+        "" => String::new(),
+        "openai" | "openai_chat" => "OAI".into(),
+        "openai_responses" => "RESP".into(),
+        "anthropic" | "anthropic_messages" => "ANT".into(),
+        "gemini" | "gemini_v1beta" => "GEM".into(),
+        other => other.chars().take(4).collect::<String>().to_uppercase(),
+    }
+}
+
+fn proto_badge_label(item: &LogRequestItem) -> Option<String> {
+    let s = short_proto(item.src_proto.as_deref());
+    let d = short_proto(item.protocol.as_deref());
+    if s.is_empty() && d.is_empty() {
+        None
+    } else if !s.is_empty() && !d.is_empty() {
+        Some(if s == d { s } else { format!("{s}→{d}") })
+    } else if !s.is_empty() {
+        Some(format!("{s}→—"))
+    } else {
+        Some(format!("→{d}"))
+    }
+}
+
+fn proto_badge_label_turn(t: &LogTurnItem) -> Option<String> {
+    let s = short_proto(t.src_proto.as_deref());
+    let d = short_proto(t.protocol.as_deref());
+    if s.is_empty() && d.is_empty() {
+        None
+    } else if !s.is_empty() && !d.is_empty() {
+        Some(if s == d { s } else { format!("{s}→{d}") })
+    } else if !s.is_empty() {
+        Some(format!("{s}→—"))
+    } else {
+        Some(format!("→{d}"))
+    }
+}
+
+/// Chuỗi "lỗi đầy đủ" cho nút sao chép §6.6: attempt cuối + final_error_message.
+fn full_error_text(item: &LogRequestItem) -> String {
+    let mut lines = Vec::new();
+    if let Some(a) = item.attempts.last() {
+        lines.push(format!(
+            "Attempt #{} · leg {} · HTTP {} · {}",
+            a.attempt_no,
+            a.leg_id,
+            a.status_code.map(|s| s.to_string()).unwrap_or_else(|| "—".into()),
+            a.error_class.clone().unwrap_or_default()
+        ));
+        if let Some(m) = &a.error_message {
+            if !m.is_empty() {
+                lines.push(m.clone());
+            }
+        }
+    }
+    if !item.final_error_message.is_empty() {
+        lines.push(item.final_error_message.clone());
+    }
+    lines.join("\n")
+}
+
+impl eframe::App for NhLogsApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // gắn Context vào handle để thread nền đánh thức UI khi có dữ liệu
+        {
+            let mut slot = self.ctx_handle.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(ctx.clone());
+            }
+        }
+        // theme: áp 1 lần ở frame đầu (auto/light/dark — SPEC §10/D7)
+        if !self.theme_applied {
+            self.theme_applied = true;
+            ctx.set_theme(match self.cfg.theme.as_str() {
+                "light" => egui::ThemePreference::Light,
+                "dark" => egui::ThemePreference::Dark,
+                _ => egui::ThemePreference::System,
+            });
+            if self.cfg.start_in_tray && self.tray.is_some() && !self.started_hidden {
+                self.started_hidden = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        // đóng cửa sổ = thu xuống tray khi có tray (SPEC §5); thoát qua menu tray
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        // hành động từ tray
+        if let Some(tray) = &mut self.tray {
+            if let Some(action) = tray.poll_action() {
+                match action {
+                    TrayAction::Show => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    TrayAction::OnlyErrors => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        if self.outcome != "final_error" {
+                            self.outcome = "final_error".to_string();
+                            self.apply_filter_change();
+                        }
+                    }
+                    TrayAction::TogglePause => {
+                        self.paused = !self.paused;
+                        if !self.paused {
+                            self.new_rows = 0;
+                            self.page = 1;
+                            self.start_load();
+                        }
+                    }
+                    TrayAction::OpenWebUi => open_browser(&self.cfg.base_url.clone()),
+                    TrayAction::Quit => {
+                        self.stop_sse();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        // có tray thì close_requested bị CancelClose ở trên —
+                        // thoát thật bằng cách gỡ điều kiện: dùng process exit
+                        // sau khi đã dừng SSE (đúng nghĩa "Thoát" của menu).
+                        std::process::exit(0);
+                    }
+                }
+            }
+        }
+
+        // nhận kết quả từ thread nền
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Health(Ok(h)) => {
+                    self.health = Some(h);
+                    self.health_error = None;
+                }
+                Msg::Health(Err(e)) => {
+                    self.health = None;
+                    self.health_error = Some(e);
+                }
+                Msg::Logs(Ok(res)) => {
+                    self.total = res.total;
+                    self.summary = res.summary;
+                    self.items = res.items;
+                    if self.selected.map(|s| s >= self.items.len()).unwrap_or(false) {
+                        self.selected = None;
+                    }
+                    self.loading = false;
+                    self.loaded_once = true;
+                }
+                Msg::Logs(Err(e)) => {
+                    self.error = Some(e);
+                    self.loading = false;
+                    self.loaded_once = true;
+                }
+                Msg::Turns(Ok(res)) => {
+                    self.turns_total = res.total;
+                    self.turns_summary = res.summary;
+                    self.turns = res.items;
+                    self.loading = false;
+                    self.loaded_once = true;
+                }
+                Msg::Turns(Err(e)) => {
+                    self.error = Some(e);
+                    self.loading = false;
+                    self.loaded_once = true;
+                }
+                Msg::TurnChildren { key, offset, result } => {
+                    if let Some(entry) = self.turn_children.get_mut(&key) {
+                        entry.loading = false;
+                        match result {
+                            Ok(res) => {
+                                if let Some(cnt) = res.turn_totals.cnt {
+                                    entry.total = cnt;
+                                }
+                                if offset == 0 {
+                                    entry.items = res.items;
+                                } else {
+                                    entry.items.extend(res.items);
+                                }
+                            }
+                            Err(e) => entry.error = Some(e),
+                        }
+                    }
+                }
+                Msg::Detail { id, result } => {
+                    let matches = self.panel.as_ref().map(|p| p.id == id).unwrap_or(false);
+                    if matches {
+                        match result {
+                            Ok((item, raw)) => {
+                                if let Some(p) = &mut self.panel {
+                                    p.detail = Some(item);
+                                    p.raw_json = raw;
+                                    // diagnostics về trước chi tiết thì dùng luôn
+                                    if let Some((did, dres)) = self.pending_diag.take() {
+                                        if did == id {
+                                            match dres {
+                                                Ok(d) => p.diag = Some(d),
+                                                Err(_) => p.diag_failed = true,
+                                            }
+                                            p.diag_loading = false;
+                                        } else {
+                                            self.pending_diag = Some((did, dres));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                // A4 lỗi → không mở panel, báo lỗi (SPEC §6)
+                                self.panel = None;
+                                self.error = Some(format!("Không mở được chi tiết {id}: {e}"));
+                            }
+                        }
+                    }
+                }
+                Msg::Diagnostics { id, result } => {
+                    let matches = self.panel.as_ref().map(|p| p.id == id).unwrap_or(false);
+                    if matches {
+                        if let Some(p) = &mut self.panel {
+                            match result {
+                                Ok(d) => p.diag = Some(d),
+                                Err(_) => p.diag_failed = true,
+                            }
+                            p.diag_loading = false;
+                        }
+                    } else if self.panel.is_none() {
+                        self.pending_diag = Some((id, result));
+                    }
+                }
+                Msg::TagsList(tags) => {
+                    self.all_tags = tags;
+                }
+                Msg::TagOp { id, result } => match result {
+                    Ok(()) => {
+                        self.load_tags_list();
+                        if self.panel.as_ref().map(|p| p.id == id).unwrap_or(false) {
+                            self.refresh_detail(&id);
+                        }
+                        self.start_load();
+                    }
+                    Err(e) => {
+                        // Hiện NGUYÊN VĂN lỗi backend (kể cả CSRF) — không lách.
+                        if let Some(p) = &mut self.panel {
+                            if p.id == id {
+                                p.tag_error = Some(e.clone());
+                            }
+                        }
+                        self.error = Some(format!("Cập nhật tag thất bại: {e}"));
+                    }
+                },
+                Msg::Export { format, result } => {
+                    self.exporting = false;
+                    match result {
+                        Ok(bytes) => self.save_export(&format, &bytes),
+                        Err(e) => self.export_note = Some(format!("Xuất file thất bại: {e}")),
+                    }
+                }
+                Msg::Sse(m) => self.handle_sse(m),
+            }
+        }
+        if self.loading {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.live_on {
+            // Nhịp chậm 5s CHỈ để: mốc "mất kết nối >15s" (§3.4) kịp lật trạng
+            // thái và tray tooltip kịp tươi. Ngoài ra UI ngủ theo sự kiện.
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
+
+        self.handle_keys(ctx);
+        self.render_topbar(ctx);
+        self.render_filters(ctx);
+        self.render_pagination(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.loading && !self.loaded_once {
+                ui.label("Đang tải…");
+                return;
+            }
+            if let Some(err) = &self.error {
+                ui.colored_label(Color32::from_rgb(0xDC, 0x26, 0x26), format!("Lỗi: {err}"));
+                if ui.button("Thử lại").clicked() {
+                    self.error = None;
+                    self.start_load();
+                }
+            }
+            if self.exporting {
+                ui.label("Đang xuất file…");
+            }
+            if let Some(note) = &self.export_note {
+                ui.label(RichText::new(note.as_str()).size(11.0).color(ui.visuals().weak_text_color()));
+            }
+            match self.mode {
+                ViewMode::Requests => {
+                    if self.items.is_empty() && !self.loading {
+                        ui.label("Chưa có request nào khớp bộ lọc");
+                        if ui.button("Đặt lại bộ lọc").clicked() {
+                            self.reset_filters();
+                        }
+                        return;
+                    }
+                    if self.loading {
+                        ui.label("Đang tải lại…");
+                    }
+                    self.render_table(ui);
+                }
+                ViewMode::Turns => {
+                    if self.turns.is_empty() && !self.loading {
+                        ui.label("Chưa có lượt nào khớp bộ lọc");
+                        if ui.button("Đặt lại bộ lọc").clicked() {
+                            self.reset_filters();
+                        }
+                        return;
+                    }
+                    if self.loading {
+                        ui.label("Đang tải lại…");
+                    }
+                    self.render_turns(ui);
+                }
+            }
+        });
+        self.render_detail_panel(ctx);
+        self.render_toasts(ctx);
+        self.render_settings(ctx);
+        self.update_tray_tooltip();
+    }
+}
+
+impl NhLogsApp {
+    fn reset_filters(&mut self) {
+        self.q.clear();
+        self.outcome.clear();
+        self.leg_id.clear();
+        self.cache_status.clear();
+        self.request_type.clear();
+        self.client_id.clear();
+        self.error_class.clear();
+        self.tag_filter.clear();
+        self.since_preset.clear();
+        self.cfg.since_preset.clear();
+        let _ = crate::config::save(&self.cfg);
+        self.apply_filter_change();
+    }
+
+    /// Phím tắt (SPEC §9.4): Ctrl+F tìm · F5/Ctrl+R tải lại · Space tạm dừng
+    /// LIVE · 1/2 đổi chế độ · Esc đóng panel · Ctrl+E xuất CSV · Enter mở
+    /// chi tiết · ↑/↓ di chuyển chọn. Bỏ qua khi đang gõ trong ô nhập.
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        let editing = ctx.memory(|m| m.focused().is_some());
+        let (esc, enter, up, down, f5, ctrl_r, ctrl_f, ctrl_e, space, one, two) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::F5),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::R),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::E),
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::Num1),
+                i.key_pressed(egui::Key::Num2),
+            )
+        });
+        if esc && self.panel.is_some() && !editing {
+            self.panel = None;
+            return;
+        }
+        if editing {
+            return;
+        }
+        if ctrl_f {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("search_box")));
+        }
+        if f5 || ctrl_r {
+            self.start_load();
+        }
+        if ctrl_e {
+            self.start_export("csv");
+        }
+        if space {
+            self.paused = !self.paused;
+            if !self.paused {
+                self.new_rows = 0;
+                self.page = 1;
+                self.start_load();
+            }
+        }
+        if one {
+            self.set_mode(ViewMode::Requests);
+        }
+        if two {
+            self.set_mode(ViewMode::Turns);
+        }
+        if self.mode == ViewMode::Requests && !self.items.is_empty() {
+            let cur = self.selected.unwrap_or(0);
+            if down {
+                self.selected = Some((cur + 1).min(self.items.len() - 1));
+            }
+            if up {
+                self.selected = Some(cur.saturating_sub(1));
+            }
+            if enter {
+                if let Some(it) = self.items.get(cur) {
+                    let id = it.request_id.clone();
+                    self.open_detail(&id);
+                }
+            }
+        }
+    }
+
+    fn render_topbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("NH Logs");
+                ui.separator();
+                match (&self.health, &self.health_error) {
+                    (Some(h), _) => {
+                        let rv = self
+                            .sse_routing_version
+                            .clone()
+                            .unwrap_or_else(|| h.routing_version.clone());
+                        let rv_txt = match &rv {
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::String(s) => s.clone(),
+                            _ => "—".to_string(),
+                        };
+                        ui.label(RichText::new(format!("● Daemon v{} · routing v{}", h.version, rv_txt)).color(Color32::from_rgb(0x04, 0x78, 0x57)));
+                        ui.label(format!("streams: {}", h.active_streams));
+                    }
+                    (None, Some(e)) => {
+                        ui.label(RichText::new("● Daemon mất kết nối").color(Color32::from_rgb(0xDC, 0x26, 0x26)))
+                            .on_hover_text(e.as_str());
+                    }
+                    _ => {
+                        ui.label("● Đang kết nối daemon…");
+                    }
+                }
+                ui.separator();
+                // Chấm LIVE + trạng thái SSE (§3.4)
+                let state = self.conn_state_display();
+                let (dot, dot_color, state_txt) = if !self.live_on {
+                    ("○", Color32::GRAY, "LIVE tắt")
+                } else if self.paused {
+                    ("●", Color32::GRAY, "Tạm dừng")
+                } else {
+                    match state {
+                        ConnState::Connected => ("●", Color32::from_rgb(0x04, 0x78, 0x57), "LIVE"),
+                        ConnState::Reconnecting => ("●", Color32::from_rgb(0xB4, 0x53, 0x09), "Đang nối lại…"),
+                        ConnState::Lost => ("●", Color32::from_rgb(0xDC, 0x26, 0x26), "Mất kết nối"),
+                    }
+                };
+                ui.label(RichText::new(format!("{dot} {state_txt}")).color(dot_color));
+                if self.live_on {
+                    if ui.button(if self.paused { "Tiếp tục" } else { "Tạm dừng" }).clicked() {
+                        self.paused = !self.paused;
+                        if !self.paused {
+                            self.new_rows = 0;
+                            self.page = 1;
+                            self.start_load();
+                        }
+                    }
+                }
+                ui.checkbox(&mut self.live_on, "LIVE").on_hover_text("Bật/tắt kênh SSE");
+                if ui.button("Chỉ lỗi").clicked() {
+                    if self.outcome != "final_error" {
+                        self.outcome = "final_error".to_string();
+                        self.apply_filter_change();
+                    }
+                }
+                ui.separator();
+                if ui.button("Mở Web UI").clicked() {
+                    open_browser(&self.cfg.base_url.clone());
+                }
+                if ui.button("Tải lại").clicked() {
+                    self.start_load();
+                }
+                if ui.button("Cấu hình").clicked() {
+                    self.show_settings = !self.show_settings;
+                }
+            });
+        });
+        // LIVE tắt/bật có hiệu lực ngay
+        if self.live_on && self.sse_stop.load(Ordering::Relaxed) {
+            self.start_sse();
+        }
+        if !self.live_on && !self.sse_stop.load(Ordering::Relaxed) {
+            self.stop_sse();
+        }
+    }
+
+    fn render_filters(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("filters").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                // chuyển chế độ (SPEC §5): [Theo Request | Theo Lượt]
+                ui.selectable_value(&mut self.mode, ViewMode::Requests, "Theo Request");
+                if ui.selectable_value(&mut self.mode, ViewMode::Turns, "Theo Lượt").changed() {
+                    // selectable_value đã gán; đồng bộ qua set_mode logic bên dưới
+                }
+                // đồng bộ mode -> cfg + reload khi đổi
+                let want = self.mode;
+                if (want == ViewMode::Turns) != (self.cfg.view_mode == "turns") {
+                    self.set_mode(want);
+                }
+                ui.separator();
+                ui.label("Tìm:");
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.q)
+                        .id(egui::Id::new("search_box"))
+                        .desired_width(280.0)
+                        .hint_text("request_id, session, prompt hoặc leg…"),
+                );
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.apply_filter_change();
+                }
+                if ui.button("Lọc").clicked() {
+                    self.apply_filter_change();
+                }
+            });
+            ui.horizontal(|ui| {
+                for (label, value) in OUTCOMES {
+                    let selected = self.outcome == value;
+                    if ui.selectable_label(selected, label).clicked() && !selected {
+                        self.outcome = value.to_string();
+                        self.apply_filter_change();
+                    }
+                }
+            });
+            ui.collapsing("Bộ lọc nâng cao", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Leg ID:");
+                    ui.add(egui::TextEdit::singleline(&mut self.leg_id).desired_width(90.0).hint_text("vd: A-1"));
+                    ui.label("Cache:");
+                    egui::ComboBox::from_id_salt("cache_status")
+                        .selected_text(match self.cache_status.as_str() {
+                            "hit" => "Cache Hit (>0)",
+                            "miss" => "Cache Miss (=0)",
+                            _ => "— Tất cả —",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (v, l) in [("", "— Tất cả —"), ("hit", "Cache Hit (>0)"), ("miss", "Cache Miss (=0)")] {
+                                if ui.selectable_value(&mut self.cache_status, v.to_string(), l).changed() {
+                                    self.apply_filter_change();
+                                }
+                            }
+                        });
+                    ui.label("Loại:");
+                    egui::ComboBox::from_id_salt("request_type")
+                        .selected_text(if self.request_type.is_empty() { "— Tất cả —".to_string() } else { self.request_type.clone() })
+                        .show_ui(ui, |ui| {
+                            for v in ["", "TEXT_TOOL", "VISION", "IMAGE", "VIDEO"] {
+                                let l = if v.is_empty() { "— Tất cả —" } else { v };
+                                if ui.selectable_value(&mut self.request_type, v.to_string(), l).changed() {
+                                    self.apply_filter_change();
+                                }
+                            }
+                        });
+                    ui.label("Khoảng:");
+                    egui::ComboBox::from_id_salt("since_preset")
+                        .selected_text(
+                            SINCE_PRESETS
+                                .iter()
+                                .find(|(_, v, _)| *v == self.since_preset)
+                                .map(|(l, _, _)| *l)
+                                .unwrap_or("Tất cả"),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (l, v, _) in SINCE_PRESETS {
+                                if ui.selectable_value(&mut self.since_preset, v.to_string(), l).changed() {
+                                    self.cfg.since_preset = self.since_preset.clone();
+                                    let _ = crate::config::save(&self.cfg);
+                                    self.apply_filter_change();
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Client:");
+                    ui.add(egui::TextEdit::singleline(&mut self.client_id).desired_width(110.0).hint_text("client_id"));
+                    ui.label("Lớp lỗi:");
+                    egui::ComboBox::from_id_salt("error_class")
+                        .selected_text(if self.error_class.is_empty() { "— Tất cả —".to_string() } else { self.error_class.clone() })
+                        .show_ui(ui, |ui| {
+                            for v in ERROR_CLASSES {
+                                let l = if v.is_empty() { "— Tất cả —" } else { v };
+                                if ui.selectable_value(&mut self.error_class, v.to_string(), l).changed() {
+                                    self.apply_filter_change();
+                                }
+                            }
+                        });
+                    ui.label("Tag:");
+                    let tags_snapshot = self.all_tags.clone();
+                    egui::ComboBox::from_id_salt("tag_filter")
+                        .selected_text(if self.tag_filter.is_empty() { "— Tất cả —".to_string() } else { self.tag_filter.clone() })
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_value(&mut self.tag_filter, String::new(), "— Tất cả —").changed() {
+                                self.apply_filter_change();
+                            }
+                            for t in &tags_snapshot {
+                                if ui.selectable_value(&mut self.tag_filter, t.clone(), t.as_str()).changed() {
+                                    self.apply_filter_change();
+                                }
+                            }
+                        });
+                    if ui.button("Áp dụng").clicked() {
+                        self.apply_filter_change();
+                    }
+                    if ui.button("Đặt lại bộ lọc").clicked() {
+                        self.reset_filters();
+                    }
+                    ui.separator();
+                    ui.menu_button("Xuất file ▾", |ui| {
+                        if ui.button("CSV").clicked() {
+                            self.start_export("csv");
+                            ui.close_menu();
+                        }
+                        if ui.button("JSONL").clicked() {
+                            self.start_export("jsonl");
+                            ui.close_menu();
+                        }
+                        if ui.button("JSON").clicked() {
+                            self.start_export("json");
+                            ui.close_menu();
+                        }
+                    });
+                });
+            });
+            // dòng tóm tắt (§5)
+            match self.mode {
+                ViewMode::Requests => {
+                    let cache_txt = format::format_pct(self.summary.get("cache_hit_pct").copied(), 0);
+                    let cost_txt = self
+                        .summary
+                        .get("total_cost_vnd")
+                        .map(|v| format::format_vnd(*v))
+                        .unwrap_or_else(|| "—".to_string());
+                    ui.label(format!(
+                        "Tổng {} dòng · Cache {} · Chi phí {}",
+                        format::format_number(self.total),
+                        cache_txt,
+                        cost_txt
+                    ));
+                }
+                ViewMode::Turns => {
+                    let cache_txt = format::format_pct(self.turns_summary.get("avg_cache_pct").copied(), 0);
+                    let cost_txt = self
+                        .turns_summary
+                        .get("avg_cost_per_turn_vnd")
+                        .map(|v| format::format_vnd(*v))
+                        .unwrap_or_else(|| "—".to_string());
+                    ui.label(format!(
+                        "Tổng {} lượt · Cache TB {} · TB {}/lượt",
+                        format::format_number(self.turns_total),
+                        cache_txt,
+                        cost_txt
+                    ));
+                }
+            }
+        });
+    }
+
+    fn render_pagination(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("pagination").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let total = match self.mode {
+                    ViewMode::Requests => self.total,
+                    ViewMode::Turns => self.turns_total,
+                };
+                ui.label(format!("Tổng {} dòng", format::format_number(total)));
+                ui.separator();
+                egui::ComboBox::from_id_salt("page_size")
+                    .selected_text(format!("{} dòng/trang", self.page_size))
+                    .show_ui(ui, |ui| {
+                        for ps in [25i64, 50, 100] {
+                            if ui.selectable_value(&mut self.page_size, ps, ps.to_string()).changed() {
+                                self.cfg.page_size = self.page_size;
+                                let _ = crate::config::save(&self.cfg);
+                                self.apply_filter_change();
+                            }
+                        }
+                    });
+                if ui.add_enabled(self.page > 1, egui::Button::new("‹ Trang trước")).clicked() {
+                    self.page -= 1;
+                    self.start_load();
+                }
+                ui.label(format!("Trang {} / {}", self.page, self.total_pages()));
+                if ui.add_enabled(self.page < self.total_pages(), egui::Button::new("Trang sau ›")).clicked() {
+                    self.page += 1;
+                    self.start_load();
+                }
+                if self.new_rows > 0 {
+                    ui.separator();
+                    if ui
+                        .button(format!("Có {} dòng mới — về trang 1 ↑", self.new_rows))
+                        .clicked()
+                    {
+                        self.new_rows = 0;
+                        self.page = 1;
+                        self.start_load();
+                    }
+                }
+            });
+        });
+    }
+
+    fn update_tray_tooltip(&mut self) {
+        if self.tray.is_none() {
+            return;
+        }
+        let state = self.conn_state_display();
+        let live_txt = if !self.live_on {
+            "LIVE tắt"
+        } else {
+            match state {
+                ConnState::Connected => "● LIVE",
+                ConnState::Reconnecting => "Đang nối lại",
+                ConnState::Lost => "Mất kết nối",
+            }
+        };
+        let text = format!("NH Logs — {} · {} lỗi chưa xem", live_txt, self.unseen_errors);
+        if text != self.tray_tooltip_cache {
+            if let Some(tray) = &mut self.tray {
+                tray.set_tooltip(&text);
+            }
+            self.tray_tooltip_cache = text;
+        }
+    }
+}
+
+impl NhLogsApp {
+    fn render_table(&mut self, ui: &mut egui::Ui) {
+        // độ rộng cột theo §5.1
+        let widths = [76.0, 96.0, 112.0, 132.0, 76.0, 300.0, 216.0, 72.0, 84.0, 130.0];
+        let headers = ["Thời gian", "Loại", "Client", "Model", "Giao thức", "Đường đi / Nguồn lỗi", "Tokens / Cache", "Độ trễ", "Chi phí", "Tags"];
+        let mut clicked: Option<usize> = None;
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (i, h) in headers.iter().enumerate() {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(widths[i], 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(*h).strong().size(11.0));
+                        },
+                    );
+                }
+            });
+            ui.separator();
+            let dark = ui.visuals().dark_mode;
+            for (idx, item) in self.items.iter().enumerate() {
+                let is_final_error = item.outcome_category == "final_error";
+                let is_selected = self.selected == Some(idx);
+                let fill = if is_selected {
+                    if dark { Color32::from_rgb(0x17, 0x25, 0x54) } else { Color32::from_rgb(0xEF, 0xF6, 0xFF) }
+                } else if is_final_error {
+                    if dark { Color32::from_rgb(0x2A, 0x12, 0x15) } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) }
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let row = egui::Frame::none().fill(fill).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        // 1. Thời gian 2 dòng
+                        ui.allocate_ui_with_layout(egui::vec2(widths[0], 48.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            let (t, d) = format::format_time_parts(item.timestamp);
+                            ui.label(RichText::new(t).size(12.0));
+                            ui.label(RichText::new(d).size(11.0).color(ui.visuals().weak_text_color()));
+                        });
+                        // 2. Loại
+                        ui.allocate_ui_with_layout(egui::vec2(widths[1], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            chain_badge(ui, &item.request_type);
+                        });
+                        // 3. Client
+                        ui.allocate_ui_with_layout(egui::vec2(widths[2], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let full: &str = if item.client_label.is_empty() { &item.client_id } else { &item.client_label };
+                            let short = format::truncate_middle(full, 16, 7, 5);
+                            badge_ui(ui, &short, BadgeVariant::Info, full);
+                        });
+                        // 4. Model
+                        ui.allocate_ui_with_layout(egui::vec2(widths[3], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let m: &str = if item.model_id.is_empty() { "—" } else { &item.model_id };
+                            ui.label(RichText::new(m).monospace().size(11.0)).on_hover_text(item.model_id.as_str());
+                        });
+                        // 5. Giao thức
+                        ui.allocate_ui_with_layout(egui::vec2(widths[4], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            match proto_badge_label(item) {
+                                Some(l) => {
+                                    let bridged = l.contains('→') && !l.ends_with("→—");
+                                    badge_ui(ui, &l, if bridged { BadgeVariant::Info } else { BadgeVariant::Neutral }, "");
+                                }
+                                None => {
+                                    ui.label("—");
+                                }
+                            }
+                        });
+                        // 6. Đường đi / Nguồn lỗi
+                        ui.allocate_ui_with_layout(egui::vec2(widths[5], 48.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            let hops = badge::parse_hops(&item.path_summary, is_final_error);
+                            let mut text = RichText::new(badge::path_display(&hops)).size(12.0);
+                            if is_final_error {
+                                text = text.color(if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xB9, 0x1C, 0x1C) });
+                            }
+                            ui.label(text).on_hover_text(item.path_summary.as_str());
+                            ui.horizontal(|ui| {
+                                if let Some(b) = badge::error_stage_badge(&item.outcome_category, item.status_code, item.final_error_class.as_deref(), &item.final_error_message) {
+                                    badge_ui(ui, &b.label, b.variant, &b.title);
+                                }
+                                if item.drift_count.unwrap_or(0) > 0 {
+                                    badge_ui(ui, &format!("⚠ Wire ({})", item.drift_count.unwrap_or(0)), BadgeVariant::Warning, "");
+                                }
+                            });
+                            if is_final_error && !item.final_error_message.is_empty() {
+                                ui.label(RichText::new(format::truncate_middle(&item.final_error_message, 60, 40, 18)).size(11.0).color(ui.visuals().weak_text_color()))
+                                    .on_hover_text(item.final_error_message.as_str());
+                            }
+                        });
+                        // 7. Tokens / Cache
+                        ui.allocate_ui_with_layout(egui::vec2(widths[6], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let title = format!(
+                                "Input: {} · Output: {} · Cache: {}",
+                                format::format_number(item.input_tokens),
+                                format::format_number(item.output_tokens),
+                                format::format_number(item.cached_tokens)
+                            );
+                            ui.label(RichText::new(format::token_breakdown_text(item)).size(11.0)).on_hover_text(title);
+                        });
+                        // 8. Độ trễ
+                        ui.allocate_ui_with_layout(egui::vec2(widths[7], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(format!("{} ms", format::format_number(item.latency_ms.round() as i64)));
+                        });
+                        // 9. Chi phí
+                        ui.allocate_ui_with_layout(egui::vec2(widths[8], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(format::format_vnd(item.cost_vnd));
+                        });
+                        // 10. Tags
+                        ui.allocate_ui_with_layout(egui::vec2(widths[9], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            for t in &item.tags {
+                                badge_ui(ui, &t.tag, BadgeVariant::Neutral, "");
+                            }
+                        });
+                    });
+                });
+                let resp = row.response.interact(egui::Sense::click());
+                if is_selected {
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                }
+                if resp.clicked() {
+                    clicked = Some(idx);
+                }
+                ui.separator();
+            }
+        });
+        if let Some(idx) = clicked {
+            self.selected = Some(idx);
+            if let Some(it) = self.items.get(idx) {
+                let id = it.request_id.clone();
+                self.open_detail(&id);
+            }
+        }
+    }
+
+    fn render_turns(&mut self, ui: &mut egui::Ui) {
+        let mut toggle: Option<LogTurnItem> = None;
+        let mut load_more: Option<LogTurnItem> = None;
+        let mut open_child: Option<String> = None;
+        let dark = ui.visuals().dark_mode;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for turn in &self.turns {
+                let key = turn_key(turn);
+                let is_error = turn.turn_status == "error";
+                let fill = if is_error {
+                    if dark { Color32::from_rgb(0x2A, 0x12, 0x15) } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) }
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let expanded = self.expanded_turn.as_deref() == Some(key.as_str());
+                let turn_pct = turn.cache_pct.or_else(|| format::calc_cache_pct(turn.input_tokens, turn.cached_tokens));
+                egui::Frame::none().fill(fill).inner_margin(egui::Margin::symmetric(6.0, 4.0)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        // Nút chữ thay ký hiệu ▸/▾: Inter không có 2 glyph này
+                        // (render thành "?") — đã kiểm chứng bằng screenshot.
+                        if ui.small_button(if expanded { "Thu gọn" } else { "Mở rộng" }).clicked() {
+                            toggle = Some(turn.clone());
+                        }
+                        let (t, d) = format::format_time_parts(turn.started_at);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(t).size(12.0));
+                            ui.label(RichText::new(d).size(11.0).color(ui.visuals().weak_text_color()));
+                        });
+                        let full: &str = if turn.client_label.is_empty() { &turn.client_id } else { &turn.client_label };
+                        badge_ui(ui, &format::truncate_middle(full, 16, 7, 5), BadgeVariant::Info, full);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format::truncate_middle(&turn.turn_id, 18, 10, 6)).monospace().size(11.0))
+                                .on_hover_text(format!("turn {} · session {}", turn.turn_id, turn.session_id));
+                            ui.label(RichText::new(format!("session {}", format::truncate_middle(&turn.session_id, 16, 7, 5))).size(11.0).color(ui.visuals().weak_text_color()));
+                        });
+                        ui.label(format!("{} request", format::format_number(turn.request_count)));
+                        for rt in &turn.request_types {
+                            chain_badge(ui, rt);
+                        }
+                        if let Some(l) = proto_badge_label_turn(turn) {
+                            badge_ui(ui, &l, BadgeVariant::Neutral, "");
+                        }
+                        ui.label(RichText::new(format!(
+                            "In {} | Out {} | Cache {} | {}",
+                            format::format_tokens(turn.input_tokens),
+                            format::format_tokens(turn.output_tokens),
+                            format::format_tokens(turn.cached_tokens),
+                            format::format_pct(turn_pct, 0)
+                        )).size(11.0));
+                        ui.label(format::format_vnd(turn.cost_vnd));
+                        if let Some(lat) = turn.latency_ms {
+                            ui.label(format!("{} ms", format::format_number(lat.round() as i64)));
+                        }
+                        if let Some(b) = badge::turn_error_stage_badge(turn) {
+                            badge_ui(ui, &b.label, b.variant, &b.title);
+                        }
+                        if turn.drift_count.unwrap_or(0) > 0 {
+                            badge_ui(ui, &format!("⚠ Wire ({})", turn.drift_count.unwrap_or(0)), BadgeVariant::Warning, "");
+                        }
+                        for t in &turn.tags {
+                            badge_ui(ui, &t.tag, BadgeVariant::Neutral, "");
+                        }
+                    });
+                    if expanded {
+                        // vùng mở rộng: dòng tổng lượt + request con nạp đợt 10
+                        let cache_txt = format::format_pct(turn_pct, 0);
+                        ui.label(RichText::new(format!(
+                            "Tổng lượt: {} request · In {} · Cache {} ({}) · Out {} · Chi phí {}",
+                            format::format_number(turn.request_count),
+                            format::format_number(turn.input_tokens),
+                            format::format_number(turn.cached_tokens),
+                            cache_txt,
+                            format::format_number(turn.output_tokens),
+                            format::format_vnd(turn.cost_vnd)
+                        )).size(11.0).color(ui.visuals().weak_text_color()));
+                        if let Some(entry) = self.turn_children.get(&key) {
+                            for child in &entry.items {
+                                let cfe = child.outcome_category == "final_error";
+                                ui.horizontal(|ui| {
+                                    ui.add_space(24.0);
+                                    let (ct, _) = format::format_time_parts(child.timestamp);
+                                    ui.label(RichText::new(ct).size(11.0));
+                                    let hops = badge::parse_hops(&child.path_summary, cfe);
+                                    ui.label(RichText::new(badge::path_display(&hops)).size(11.0));
+                                    if let Some(b) = badge::error_stage_badge(&child.outcome_category, child.status_code, child.final_error_class.as_deref(), &child.final_error_message) {
+                                        badge_ui(ui, &b.label, b.variant, &b.title);
+                                    }
+                                    ui.label(RichText::new(format::token_breakdown_text(child)).size(11.0));
+                                    ui.label(format::format_vnd(child.cost_vnd));
+                                    if ui.small_button("Chi tiết").clicked() {
+                                        open_child = Some(child.request_id.clone());
+                                    }
+                                });
+                            }
+                            if let Some(e) = &entry.error {
+                                ui.colored_label(Color32::from_rgb(0xDC, 0x26, 0x26), format!("Lỗi tải request con: {e}"));
+                            }
+                            let remaining = crate::models::turn_next_batch(entry.items.len() as i64, entry.total);
+                            if entry.loading {
+                                ui.label("Đang tải request con…");
+                            } else if remaining > 0 {
+                                let total_left = entry.total - entry.items.len() as i64;
+                                if ui.button(format!("Hiện thêm {} (còn {})", remaining, total_left)).clicked() {
+                                    load_more = Some(turn.clone());
+                                }
+                            }
+                        } else {
+                            ui.label("Đang tải request con…");
+                        }
+                    }
+                });
+                ui.separator();
+            }
+        });
+        if let Some(turn) = toggle {
+            let key = turn_key(&turn);
+            if self.expanded_turn.as_deref() == Some(key.as_str()) {
+                self.expanded_turn = None;
+            } else {
+                self.expanded_turn = Some(key);
+                if !self.turn_children.contains_key(&turn_key(&turn)) {
+                    self.load_turn_children(&turn, 0);
+                }
+            }
+        }
+        if let Some(turn) = load_more {
+            let offset = self
+                .turn_children
+                .get(&turn_key(&turn))
+                .map(|e| e.items.len() as i64)
+                .unwrap_or(0);
+            self.load_turn_children(&turn, offset);
+        }
+        if let Some(id) = open_child {
+            self.open_detail(&id);
+        }
+    }
+}
+
+impl NhLogsApp {
+    /// Panel chi tiết trượt từ phải ~640px (SPEC §6/D3) — vẽ dạng lớp phủ
+    /// (Area neo phải), KHÔNG làm bảng co lại.
+    fn render_detail_panel(&mut self, ctx: &egui::Context) {
+        if self.panel.is_none() {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let width = 640.0f32.min(screen.width() - 16.0);
+        let pos = egui::pos2(screen.right() - width - 8.0, screen.top() + 8.0);
+        let mut close = false;
+        let mut filter_leg: Option<String> = None;
+        let mut open_webui = false;
+        let mut tag_add: Option<String> = None;
+        let mut tag_remove: Option<String> = None;
+        let mut copy_text: Option<String> = None;
+        let tags_snapshot = self.all_tags.clone();
+
+        egui::Area::new(egui::Id::new("detail_panel"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let dark = ui.visuals().dark_mode;
+                let fill = if dark { Color32::from_rgb(0x11, 0x1C, 0x33) } else { Color32::WHITE };
+                egui::Frame::none()
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, if dark { Color32::from_rgb(0x1E, 0x29, 0x3B) } else { Color32::from_rgb(0xE2, 0xE8, 0xF0) }))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(12.0))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 24.0);
+                        ui.set_max_height(screen.height() - 32.0);
+                        let panel = self.panel.as_mut().unwrap();
+                        ui.horizontal(|ui| {
+                            ui.heading("Chi tiết request");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("× Đóng (Esc)").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            if panel.detail.is_none() {
+                                ui.label("Đang tải chi tiết…");
+                                return;
+                            }
+                            let item = panel.detail.as_ref().unwrap().clone();
+                            // --- Đầu panel (§6.2) ---
+                            ui.horizontal_wrapped(|ui| {
+                                chain_badge(ui, &item.request_type);
+                                let full: &str = if item.client_label.is_empty() { &item.client_id } else { &item.client_label };
+                                badge_ui(ui, full, BadgeVariant::Info, full);
+                                if let Some(l) = proto_badge_label(&item) {
+                                    badge_ui(ui, &l, BadgeVariant::Info, "");
+                                }
+                                badge_ui(ui, &format!("HTTP {}", item.status_code), if item.status_code >= 400 { BadgeVariant::Error } else { BadgeVariant::Success }, "");
+                                if let Some(b) = badge::error_stage_badge(&item.outcome_category, item.status_code, item.final_error_class.as_deref(), &item.final_error_message) {
+                                    badge_ui(ui, &b.label, b.variant, &b.title);
+                                }
+                            });
+                            ui.label(RichText::new(if item.model_id.is_empty() { "—".to_string() } else { item.model_id.clone() }).monospace().size(12.0));
+                            let trace_id = item
+                                .trace_id
+                                .clone()
+                                .or_else(|| panel.diag.as_ref().and_then(|d| d.trace_id.clone()))
+                                .unwrap_or_default();
+                            // --- Thông tin định danh + sao chép (§6.6) ---
+                            egui::Grid::new("detail_info").num_columns(3).spacing([8.0, 3.0]).show(ui, |ui| {
+                                ui.label("request_id");
+                                ui.label(RichText::new(item.request_id.as_str()).monospace().size(11.0));
+                                if ui.small_button("Sao chép").clicked() {
+                                    copy_text = Some(item.request_id.clone());
+                                }
+                                ui.end_row();
+                                ui.label("trace_id");
+                                ui.label(RichText::new(if trace_id.is_empty() { "—" } else { trace_id.as_str() }).monospace().size(11.0));
+                                if ui.add_enabled(!trace_id.is_empty(), egui::Button::new("Sao chép").small()).clicked() {
+                                    copy_text = Some(trace_id.clone());
+                                }
+                                ui.end_row();
+                                ui.label("session / turn");
+                                ui.label(RichText::new(format!("{} / {}", item.session_id, item.turn_id)).monospace().size(11.0));
+                                ui.label("");
+                                ui.end_row();
+                                let (t, d) = format::format_time_parts(item.timestamp);
+                                ui.label("Thời gian");
+                                ui.label(format!("{t} · {d}"));
+                                ui.label("");
+                                ui.end_row();
+                                ui.label("Độ trễ · Chi phí");
+                                ui.label(format!(
+                                    "{} ms · {}",
+                                    format::format_number(item.latency_ms.round() as i64),
+                                    format::format_vnd(item.cost_vnd)
+                                ));
+                                ui.label("");
+                                ui.end_row();
+                            });
+                            // --- Tokens/Cache (§7.2) ---
+                            let pct = format::effective_cache_pct(&item);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format::token_breakdown_text(&item)).size(12.0));
+                                if let Some(p) = pct {
+                                    if p >= 50.0 {
+                                        ui.label(RichText::new("(cache cao)").size(11.0).color(Color32::from_rgb(0x0F, 0x76, 0x6E)));
+                                    }
+                                }
+                            });
+                            if !item.final_error_message.is_empty() {
+                                egui::Frame::none()
+                                    .fill(if dark { Color32::from_rgb(0x2A, 0x12, 0x15) } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) })
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::same(8.0))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(item.final_error_message.as_str()).size(12.0));
+                                    });
+                            }
+                            if let Some(rr) = &item.route_reason {
+                                if !rr.is_empty() {
+                                    ui.label(RichText::new(format!("Lý do chọn đường: {rr}")).size(11.0).color(ui.visuals().weak_text_color()));
+                                }
+                            }
+                            ui.separator();
+                            // --- Attempt-list (§6.3) ---
+                            ui.label(RichText::new(format!("Các lần thử ({})", item.attempts.len())).strong());
+                            if item.attempts.is_empty() {
+                                if let Some(rr) = &item.route_reason {
+                                    ui.label(RichText::new(rr.as_str()).size(11.0));
+                                } else {
+                                    ui.label("Không có attempt nào được ghi.");
+                                }
+                            }
+                            let src = short_proto(item.src_proto.as_deref());
+                            for a in &item.attempts {
+                                egui::Frame::none()
+                                    .fill(if dark { Color32::from_rgb(0x1E, 0x29, 0x3B) } else { Color32::from_rgb(0xF1, 0xF5, 0xF9) })
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::same(8.0))
+                                    .show(ui, |ui| {
+                                        let is_gate = a.attempt_kind.as_deref() == Some("gate_blocked");
+                                        let st = a.status_code.unwrap_or(0);
+                                        let result_txt = if is_gate {
+                                            "Cổng chặn".to_string()
+                                        } else if st >= 400 {
+                                            format!("Lỗi HTTP {st}")
+                                        } else if st > 0 {
+                                            format!("HTTP {st}")
+                                        } else {
+                                            "—".to_string()
+                                        };
+                                        ui.label(RichText::new(format!(
+                                            "#{} {} · {} · {}",
+                                            a.attempt_no,
+                                            a.leg_id,
+                                            a.provider_id.clone().unwrap_or_else(|| "—".into()),
+                                            a.model_id.clone().unwrap_or_else(|| "—".into())
+                                        )).size(12.0).strong());
+                                        ui.label(RichText::new(format!(
+                                            "{}→{} · key {} · {} · {} ms{}",
+                                            if src.is_empty() { "—".to_string() } else { src.clone() },
+                                            short_proto(a.dst_proto.as_deref()),
+                                            a.key_masked.clone().unwrap_or_else(|| "—".into()),
+                                            result_txt,
+                                            a.latency_ms.map(|v| format::format_number(v.round() as i64)).unwrap_or_else(|| "—".into()),
+                                            a.script_action.as_ref().map(|s| format!(" · {s}")).unwrap_or_default()
+                                        )).size(11.0).color(ui.visuals().weak_text_color()));
+                                        if let Some(gr) = &a.gate_reason {
+                                            if !gr.is_empty() {
+                                                ui.label(RichText::new(format!("Cổng: {gr}")).size(11.0));
+                                            }
+                                        }
+                                        if let Some(em) = &a.error_message {
+                                            if !em.is_empty() {
+                                                ui.label(RichText::new(em.as_str()).size(11.0).color(if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xB9, 0x1C, 0x1C) }));
+                                            }
+                                        }
+                                        if let Some(ec) = &a.error_class {
+                                            if !ec.is_empty() {
+                                                ui.label(RichText::new(format!("Lớp lỗi: {ec}")).size(11.0).color(ui.visuals().weak_text_color()));
+                                            }
+                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Lọc theo leg này").clicked() {
+                                                filter_leg = Some(a.leg_id.clone());
+                                            }
+                                            if ui.small_button("Mở leg trong Web UI").clicked() {
+                                                open_webui = true;
+                                            }
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                            if !item.attempts.is_empty() {
+                                ui.label(RichText::new("(Mở leg trong Web UI: mở trang chủ Web UI — tự chọn leg trong Studio, Web UI chưa có deep-link tới leg)").size(11.0).color(ui.visuals().weak_text_color()));
+                            }
+                            ui.separator();
+                            // --- Wire 4 chặng (§6.4) ---
+                            ui.label(RichText::new("Kiểm tra Wire 4 chặng (Zero-Content)").strong());
+                            if panel.diag_loading && panel.diag.is_none() {
+                                ui.label("Đang tải chẩn đoán…");
+                            } else if panel.diag_failed || panel.diag.is_none() {
+                                ui.label("Chưa có bản ghi Wire Trace");
+                            } else {
+                                let diag = panel.diag.as_ref().unwrap();
+                                match wire::extract_wire(diag) {
+                                    None => {
+                                        ui.label("Chưa có bản ghi Wire Trace");
+                                    }
+                                    Some(w) => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if !w.mode_label.is_empty() {
+                                                badge_ui(ui, &w.mode_label, BadgeVariant::Info, "");
+                                            }
+                                            if let Some(es) = &w.error_stage_label {
+                                                badge_ui(ui, es, BadgeVariant::Error, "");
+                                            }
+                                            let lbl = w.summary_label();
+                                            badge_ui(ui, &lbl, if w.is_clean() { BadgeVariant::Success } else { BadgeVariant::Warning }, "");
+                                        });
+                                        for st in &w.stages {
+                                            egui::Frame::none()
+                                                .fill(if dark { Color32::from_rgb(0x1E, 0x29, 0x3B) } else { Color32::from_rgb(0xF8, 0xFA, 0xFC) })
+                                                .rounding(egui::Rounding::same(6.0))
+                                                .inner_margin(egui::Margin::same(8.0))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new(st.title.as_str()).strong().size(12.0));
+                                                        if !st.protocol.is_empty() {
+                                                            ui.label(RichText::new(st.protocol.as_str()).monospace().size(11.0));
+                                                        }
+                                                        match st.state {
+                                                            wire::StageState::Skipped => badge_ui(ui, "Bỏ qua", BadgeVariant::Neutral, ""),
+                                                            wire::StageState::Ok => badge_ui(ui, "Hợp lệ", BadgeVariant::Success, ""),
+                                                            wire::StageState::Warning => badge_ui(ui, "Cảnh báo", BadgeVariant::Warning, ""),
+                                                        }
+                                                    });
+                                                    if !st.meta.is_empty() {
+                                                        ui.label(RichText::new(st.meta.as_str()).size(11.0).color(ui.visuals().weak_text_color()));
+                                                    }
+                                                    if !st.timeline.is_empty() {
+                                                        ui.label(RichText::new(st.timeline.as_str()).size(11.0).color(ui.visuals().weak_text_color()));
+                                                    }
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                        for an in &w.anomalies {
+                                            let stage = an.stage.clone().unwrap_or_default();
+                                            let healed = if an.healed == Some(true) { " (Đã tự vá)" } else { "" };
+                                            ui.label(RichText::new(format!("{stage}: {} — {detail}{healed}", an.code, detail = an.detail)).size(11.0));
+                                        }
+                                        let others = wire::other_events(diag);
+                                        if !others.is_empty() {
+                                            ui.collapsing(format!("Sự kiện chẩn đoán khác ({})", others.len()), |ui| {
+                                                for ev in others {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(RichText::new(ev.event_code.as_str()).monospace().size(11.0));
+                                                        let msg = ev.message_redacted.clone().filter(|m| !m.is_empty()).or_else(|| ev.field.clone()).unwrap_or_default();
+                                                        if !msg.is_empty() {
+                                                            ui.label(RichText::new(msg).size(11.0));
+                                                        }
+                                                        let sev = ev.severity.clone().unwrap_or_default().to_uppercase();
+                                                        let v = match sev.as_str() {
+                                                            "ERROR" => BadgeVariant::Error,
+                                                            "WARNING" => BadgeVariant::Warning,
+                                                            _ => BadgeVariant::Neutral,
+                                                        };
+                                                        if !sev.is_empty() {
+                                                            badge_ui(ui, &sev, v, "");
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            // --- Tags (§6.5) ---
+                            ui.label(RichText::new("Tags").strong());
+                            ui.horizontal_wrapped(|ui| {
+                                for t in &item.tags {
+                                    let (bg, fg) = tag_chip_colors(&t.tag, dark);
+                                    egui::Frame::none()
+                                        .fill(bg)
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(t.tag.as_str()).size(11.0).color(fg));
+                                                if ui.small_button("×").on_hover_text("Gỡ tag").clicked() {
+                                                    tag_remove = Some(t.tag.clone());
+                                                }
+                                            });
+                                        });
+                                }
+                                if item.tags.is_empty() {
+                                    ui.label(RichText::new("(chưa có tag)").size(11.0).color(ui.visuals().weak_text_color()));
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut panel.tag_input).desired_width(160.0).hint_text("Tag mới (≤64 ký tự)"));
+                                if ui.button("+ Tag").clicked() {
+                                    match crate::api::validate_tag(&panel.tag_input) {
+                                        Ok(t) => {
+                                            tag_add = Some(t);
+                                            panel.tag_input.clear();
+                                            panel.tag_error = None;
+                                        }
+                                        Err(e) => panel.tag_error = Some(e),
+                                    }
+                                }
+                            });
+                            if !tags_snapshot.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Tag sẵn có:").size(11.0).color(ui.visuals().weak_text_color()));
+                                    for t in &tags_snapshot {
+                                        if !item.tags.iter().any(|x| x.tag == *t) && ui.small_button(t.as_str()).clicked() {
+                                            tag_add = Some(t.clone());
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(e) = &panel.tag_error {
+                                ui.colored_label(Color32::from_rgb(0xDC, 0x26, 0x26), format!("Tag: {e}"));
+                            }
+                            ui.separator();
+                            // --- Sao chép (§6.6) ---
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Sao chép lỗi đầy đủ").clicked() {
+                                    copy_text = Some(full_error_text(&item));
+                                }
+                                if ui.button("Sao chép JSON chi tiết").clicked() {
+                                    copy_text = Some(panel.raw_json.clone());
+                                }
+                            });
+                        });
+                    });
+            });
+        if let Some(text) = copy_text {
+            ctx.copy_text(text);
+        }
+        if open_webui {
+            open_browser(&self.cfg.base_url.clone());
+        }
+        if let Some(leg) = filter_leg {
+            self.leg_id = leg;
+            self.panel = None;
+            self.apply_filter_change();
+        } else if close {
+            self.panel = None;
+        }
+        if let Some(t) = tag_add {
+            if let Some(p) = &self.panel {
+                let id = p.id.clone();
+                self.tag_op(&id, &t, true);
+            }
+        }
+        if let Some(t) = tag_remove {
+            if let Some(p) = &self.panel {
+                let id = p.id.clone();
+                self.tag_op(&id, &t, false);
+            }
+        }
+    }
+
+    /// Toast trong cửa sổ (góc phải-dưới) cho final_error qua SSE (§9.1).
+    /// LỆCH CÓ GHI: SPEC nhắm toast Windows gốc; viewport phụ chưa kiểm chứng
+    /// được trong môi trường này nên V1 dùng chồng toast trong cửa sổ —
+    /// click toast vẫn mở app + panel chi tiết của request đó.
+    fn render_toasts(&mut self, ctx: &egui::Context) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        let mut dismiss: Option<u64> = None;
+        let mut open_id: Option<String> = None;
+        egui::Area::new(egui::Id::new("toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                for card in &self.toasts {
+                    let dark = ui.visuals().dark_mode;
+                    let resp = egui::Frame::none()
+                        .fill(if dark { Color32::from_rgb(0x2A, 0x12, 0x15) } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) })
+                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xDC, 0x26, 0x26)))
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Lỗi cuối mới").strong().size(12.0).color(Color32::from_rgb(0xDC, 0x26, 0x26)));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        dismiss = Some(card.id);
+                                    }
+                                });
+                            });
+                            ui.label(RichText::new(card.title.as_str()).size(12.0));
+                            ui.label(RichText::new(card.body.as_str()).size(11.0).color(ui.visuals().weak_text_color()));
+                            if card.request_id.is_some() {
+                                ui.label(RichText::new("Nhấn để mở chi tiết").size(11.0).color(ui.visuals().weak_text_color()));
+                            }
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        if let Some(rid) = &card.request_id {
+                            open_id = Some(rid.clone());
+                        }
+                        dismiss = Some(card.id);
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+        if let Some(id) = dismiss {
+            self.toasts.retain(|c| c.id != id);
+        }
+        if let Some(rid) = open_id {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.open_detail(&rid);
+        }
+    }
+
+    fn render_settings(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Cấu hình")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                egui::Grid::new("cfg_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Địa chỉ daemon");
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.base_url).desired_width(260.0));
+                    ui.end_row();
+                    ui.label("Theme");
+                    egui::ComboBox::from_id_salt("cfg_theme")
+                        .selected_text(match self.cfg.theme.as_str() {
+                            "light" => "Sáng",
+                            "dark" => "Tối",
+                            _ => "Tự động (theo Windows)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.cfg.theme, "auto".to_string(), "Tự động (theo Windows)");
+                            ui.selectable_value(&mut self.cfg.theme, "light".to_string(), "Sáng");
+                            ui.selectable_value(&mut self.cfg.theme, "dark".to_string(), "Tối");
+                        });
+                    ui.end_row();
+                    ui.label("Số dòng/trang");
+                    egui::ComboBox::from_id_salt("cfg_page_size")
+                        .selected_text(format!("{}", self.cfg.page_size))
+                        .show_ui(ui, |ui| {
+                            for ps in [25i64, 50, 100] {
+                                ui.selectable_value(&mut self.cfg.page_size, ps, ps.to_string());
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Admin token");
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.admin_token).desired_width(260.0).password(true));
+                    ui.end_row();
+                });
+                ui.label(RichText::new("Admin token hiện CHƯA được gửi đi — cách backend trích token (T-AUTH-2) chưa verify; app chỉ chạy khi daemon không đặt NH_ADMIN_TOKEN.").size(11.0).color(ui.visuals().weak_text_color()));
+                ui.checkbox(&mut self.cfg.toast_on_final_error, "Toast khi có request lỗi cuối (final_error)");
+                ui.checkbox(&mut self.cfg.start_in_tray, "Khởi động ẩn trong tray (chỉ Windows)");
+                ui.horizontal(|ui| {
+                    if ui.button("Lưu cấu hình").clicked() {
+                        self.page_size = self.cfg.page_size;
+                        let _ = crate::config::save(&self.cfg);
+                        self.theme_applied = false; // áp lại theme ở frame sau
+                        self.stop_sse();
+                        if self.live_on {
+                            self.start_sse();
+                        }
+                        self.apply_filter_change();
+                    }
+                    if ui.button("Đóng").clicked() {
+                        self.show_settings = false;
+                    }
+                });
+            });
+        if !open {
+            self.show_settings = false;
+        }
+    }
+}

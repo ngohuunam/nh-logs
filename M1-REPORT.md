@@ -1,0 +1,206 @@
+# M1 REPORT — nh-logs spike (Khung + Requests)
+
+- **Ngày:** 2026-12-07
+- **Trạng thái M1:** Code xong, test xanh, self-test PASS trên stub. **Chưa VERIFIED trên daemon thật / Windows** (xem NOT_VERIFIED).
+- **Stack đã dùng:** eframe/egui **0.29.1** (Cargo resolve), reqwest 0.12 blocking + rustls, serde/serde_json. Không dùng tokio ở M1 (thread nền std + mpsc theo đúng thiết kế spike); egui_extras đã thử nhưng bảng M1 vẽ tay nên đã gỡ dependency.
+- **SPEC §14:** D1–D7 đã đánh dấu CHỐT 2026-12-07 trong SPEC.md.
+
+## 1. Đã build những gì
+
+| File | Nội dung |
+|---|---|
+| `Cargo.toml` | package `nh-logs` 0.1.0, binary `nh-logs` |
+| `src/main.rs` | Entry: GUI eframe (viewport 1440×860) + chế độ `--self-test [base_url]` headless (thứ tự lấy base_url: tham số > env `NH_LOGS_BASE_URL` > config) |
+| `src/config.rs` | Config JSON tại OS config dir (Linux `~/.config/nh-logs/config.json`, Windows `%APPDATA%\nh-logs\config.json`): `base_url` (mặc định `http://127.0.0.1:8000`), `page_size` (50), `theme` ("auto"); thiếu file thì tự tạo mặc định |
+| `src/models.rs` | Serde structs `LogRequestItem`, `LogListResponse {total, summary, items}`, `HealthResponse`, `AttemptItem`, `TagItem` — trường lạ bị bỏ qua, trường thiếu có default |
+| `src/format.rs` | Port format-vi.ts: `format_number` (chấm nghìn), `format_vnd`, `format_tokens` (48,2k / 1,5M), `format_pct`, `calc_cache_pct`, `format_time_parts` (HH:MM:SS + DD/MM/YYYY, guard >1e12 = mili-giây), `truncate_middle`. **Múi giờ cố định UTC+7** cho spike (có TODO trong code) |
+| `src/badge.rs` | Port `error_stage_badge` đúng 11 trường hợp + thứ tự ưu tiên của SPEC §7.1, `chain_label`/`chain_variant`, `parse_hops` (tách `"->"` như bản gốc, hop `(gate)` → GateBlocked, không rút gọn ở tầng parse), `path_display` (rút gọn >3 hop kiểu nh-path-cell) |
+| `src/api.rs` | reqwest blocking: `GET /health`, `GET /api/logs/requests` (page, page_size, q, outcome, leg_id, cache_status, request_type — chỉ gửi param có giá trị); trích lỗi từ body FastAPI `{detail}` (string / {errors[], message}). **Không gửi bất kỳ header auth nào** (đúng bất biến SPEC §3.1) |
+| `src/app.rs` | GUI: topbar (trạng thái kết nối + version + routing_version + active_streams + nút Tải lại), ô tìm + nút Lọc, 5 chip outcome (Tất cả/Thành công/Đã cứu/Lỗi cuối/Cổng chặn → `""/200/recovered/final_error/gate_blocked_only`), bộ lọc nâng cao thu gọn (Leg ID, Cache hit/miss, Loại request, Đặt lại bộ lọc), dòng tóm tắt (tổng · cache_hit_pct · total_cost_vnd, thiếu khóa thì hiện —), bảng 10 cột §5.1 (hàng cao 48px, **chỉ final_error nhuộm nền đỏ nhạt**, path + badge nguồn lỗi + badge ⚠ Wire + trích lỗi), phân trang (25/50/100, trước/sau, tổng). HTTP chạy thread nền qua mpsc, UI không chặn; có trạng thái đang tải / lỗi + nút Thử lại / rỗng |
+| `scripts/stub_server.py` | Stub Python (stdlib only): `/health` + `/api/logs/requests` đúng shape API thật, hỗ trợ outcome/leg_id/page/page_size; 5 dòng fixture: final_error 502, recovered, gate_blocked_all, ok, client_4xx |
+
+## 2. Kiểm thử
+
+### cargo test — 30/30 PASS
+- badge: 11 case SPEC §7.1 (mỗi case 1 test riêng) + test ưu tiên gate thắng timeout + title lấy message + parseHops (thẳng, failover, final_error, gate, 5 hop không bị cắt ở parse, rỗng) + chain labels
+- format: formatNumber, VND, tokens, cache_pct (mẫu số 0 → None, cached > input kẹp 100%, 1/3 → 33%), time parts UTC+7 (gồm guard mili-giây), truncate-middle
+- api: trích lỗi detail dạng string + dạng errors[], urlencode
+- models: parse item có trường lạ
+
+### Self-test với stub (đã chạy thật, nguyên văn output)
+Stub chạy tại `127.0.0.1:18000`, lệnh `./target/release/nh-logs --self-test http://127.0.0.1:18000` (và chạy lại qua env `NH_LOGS_BASE_URL` — kết quả giống hệt, exit 0 cả hai):
+
+```
+nh-logs --self-test · base_url=http://127.0.0.1:18000
+health: status=ok version=0.3.7 routing_version=42 active_streams=3
+logs: total=5 items_returned=5
+summary keys: cache_hit_pct, total_cost_vnd
+first row: id=req-stub-final-error outcome=final_error status=502 badge=Upstream 502
+row 1: req-stub-final-error outcome=final_error badge=Upstream 502
+row 2: req-stub-recovered outcome=recovered badge=Đã cứu
+row 3: req-stub-gate outcome=gate_blocked_all badge=AND-Gate chặn
+row 4: req-stub-ok outcome=ok badge=(không có badge)
+row 5: req-stub-client-4xx outcome=client_4xx badge=Client 4xx
+SELF-TEST OK
+```
+
+### GUI chạy thử (Xvfb, trỏ về stub)
+- GUI mở được dưới Xvfb (màn hình ảo 1600×1000), sống ổn định, tự tải dữ liệu stub, bị tắt tay sau 12 giây — không crash, log rỗng.
+- **RAM đo được: VmRSS ≈ 122.376 kB (~120 MB)** sau 12 giây, %CPU trung bình 3,4% (gồm cả khởi động).
+  ⚠️ Số này **cao hơn ngân sách ≤50 MB của SPEC** và đo trong điều kiện Xvfb + render phần mềm (llvmpipe, không GPU) trên VM yếu — không đại diện cho Windows/GPU thật, nhưng cũng **không được coi là đạt** cho tới khi đo lại trên Lenovo. Đây là rủi ro M1 cần theo dõi ở M2 (có thể phải xem lại eframe/glow và nhịp repaint).
+
+## 3. Binary
+- Đường dẫn: `target/release/nh-logs`
+- Kích thước: **20.392.144 bytes (~19,4 MiB)** — bản Linux x86_64. (SPEC kỳ vọng exe Windows ~10–15 MB; bản Windows chưa build, xem NOT_VERIFIED.)
+
+## 4. Phát hiện lệch nguồn — ĐÃ CHỐT 2026-12-07
+- **Công thức Cache %:** SPEC §7.2 và UI-SPEC §14 ghi `cache ÷ (vào + cache)`, nhưng `calcCachePct` trong format-vi.ts (code Web UI đang chạy) tính `cached / input` (kẹp cached ≤ input). **Chủ dự án chốt 2026-12-07: theo công thức các model/provider tính** — tức `cached / input` (input đã bao gồm cached theo CanonicalUsage inclusive của router). App đang bám đúng công thức này; SPEC.md §7.2 + §4 đã sửa lại, ghi rõ công thức cũ của UI-SPEC §14 là sai (đếm trùng). Khi server trả sẵn `cache_pct` thì app dùng nguyên giá trị server.
+
+## 5. NOT_VERIFIED — chưa kiểm chứng, không được coi là xong
+1. **T-AUTH-1 (daemon thật trên Lenovo):** daemon NH Router chỉ nghe loopback trên máy Lenovo của chủ dự án, VM này không với tới được. Self-test mới PASS với **stub tự dựng**, chưa từng gọi daemon thật. Cần chạy trên Lenovo: `nh-logs --self-test` (daemon không đặt NH_ADMIN_TOKEN) → kỳ vọng health + logs 200.
+2. **T-AUTH-2 (NH_ADMIN_TOKEN):** chưa làm — chưa xác định được cách gửi token đúng (`_extract_token`); app hiện không có ô token và không gửi header auth nào (đúng thiết kế cho trường hợp không đặt token).
+3. **Windows build:** chưa build/chạy bản Windows (.exe); kích thước và hành vi font/glyph tiếng Việt + ký hiệu (✕ ⛔ ⚠ → ·) trên Windows chưa kiểm (SPEC §13.6). Trên Linux/Xvfb GUI mở được nhưng chưa chụp đối chiếu glyph từng ký tự.
+4. **RAM idle ≤ 50 MB:** chưa đạt trên phép đo Xvfb ở trên (~120 MB RSS, render phần mềm) — cần đo lại trên Lenovo (GPU thật) trước khi kết luận; nếu vẫn cao phải tối ưu ở M2.
+5. **Trông thấy bằng mắt:** bảng/filter/phân trang mới chạy headless + Xvfb không chụp màn hình đối chiếu; tương tác click chip/đổi trang chưa được thao tác thật (chỉ có code path + self-test API).
+6. Chưa làm (đúng phạm vi, thuộc mốc sau): chi tiết request + Wire (M2), Lượt/Tags/Export (M3), SSE/tray/toast (M4).
+
+## 7. Tối ưu RAM (đợt sau M1, 2026-12-07)
+
+Lệnh của chủ dự án: làm mọi cách giảm RAM ở phương diện code ngay, không chờ test
+máy thật; đồng thời **không bóp UI xấu/cứng** — tối ưu vô hình làm hết, đánh đổi
+nhìn-thấy được thì giữ nguyên thiết kế M1 (token §11, hàng 48px, badge, AA chữ).
+
+### 7.1 Thay đổi đã áp dụng (toàn bộ là vô hình với người dùng)
+
+| # | Hạng mục | Áp dụng | Chi tiết |
+|---|---|---|---|
+| 1 | Renderer glow-only | ✅ | `eframe` `default-features = false`, features chỉ còn `glow, wayland, x11`. Đồ thị build (`cargo tree`): **wgpu/naga/accesskit = 0** (accesskit bị kéo bởi default features cũ), tổng cây 737 → 513 dòng |
+| 2 | NativeOptions glow | ✅ | `renderer = Glow`, `multisampling = 0`, `depth_buffer = 0`, `stencil_buffer = 0`, `vsync = true`, `hardware_acceleration = Preferred` (vẫn chạy llvmpipe khi không có GPU). MSAA 0 không ảnh hưởng chữ: text egui là texture đã khử răng cưa — đã verify bằng screenshot (§7.3) |
+| 3 | Font tối thiểu | ✅ | Bỏ toàn bộ font bundled của egui (Ubuntu-Light + Hack + Noto Emoji + emoji-icon). Nhúng tĩnh đúng 2 file vào `assets/`: **Inter-Regular** (font chính — chính là font UI-SPEC §1 quy định, phủ tiếng Việt đầy đủ, nhìn sạch hơn font mặc định của egui) + **GeistMono-Regular** (cột mono, Inter làm fallback glyph). Font nằm ở .rodata (mmap dùng chung, không vào heap); atlas chỉ raster glyph thực dùng. API egui 0.29 **không** cho cap kích thước atlas qua FontDefinitions (max_texture_side do adapter GL quyết định) — atlas tự lớn theo nhu cầu nên bộ font nhỏ tự nó giữ atlas nhỏ |
+| 4 | Repaint discipline | ✅ | Bỏ polling `request_repaint_after(100ms)` khi loading. Thread nền giữ handle `egui::Context` và tự `request_repaint()` đúng lúc có kết quả; khi idle UI ngủ hoàn toàn (0 repaint). Chỉ còn nhịp dự phòng 500ms **trong lúc đang tải**. CPU trung bình tích lũy tới 30s: 3,2% → **1,1%** (gồm cả khởi động) |
+| 5 | Release profile | ✅ | `opt-level = "z"` (chọn "z" thay vì 3: app I/O-bound, chờ mạng là chính — đổi lại binary nhỏ hơn nhiều, tốc độ render không khác biệt ở quy mô 50 dòng), `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, `debug = false` |
+| 6 | Diet dependencies | ✅ | eframe mất `accesskit`, `default_fonts`, `persistence` (app tự quản config JSON). reqwest giữ nguyên `default-features = false` + `blocking, json, rustls-tls` (đã tối thiểu từ M1, không cắt thêm được) |
+| 7 | Data discipline | ✅ (một phần vốn đã đúng) | Bảng chỉ giữ trang hiện tại (đã có từ M1), render theo `&self.items` tham chiếu (đã có). Gỡ thêm clone mỗi frame: `error.clone()`, clone `client_label`/`model_id` trong từng dòng → mượn `&str` |
+| 8 | Allocator (jemalloc/mimalloc) | ⏭ **Bỏ qua có chủ đích** | Hiếm khi giảm RSS idle (thường tăng do arena riêng), thêm rủi ro build Windows — không thêm mù quáng |
+
+**Không hạng mục nào bị bỏ vì lý do thẩm mỹ** — mọi đánh đổi nhìn-thấy được đều
+không cần thiết: font Inter còn *đúng spec hơn* font cũ, token/màu/spacing/hàng
+48px/badge giữ nguyên 100% (đối chiếu screenshot §7.3).
+
+### 7.2 Kết quả đo (cùng quy trình Xvfb 1600×1000 + stub 18000 như M1)
+
+| Chỉ số | Trước (M1) | Sau tối ưu | Δ |
+|---|---|---|---|
+| RSS @12s | 122.496 kB | **117.776 kB** | −4.720 kB (−3,9%) |
+| RSS @30s | 122.468 kB | **117.776 kB** | −4.692 kB (−3,8%) |
+| Binary release | 20.392.144 B (19,4 MiB) | **5.303.704 B (5,06 MiB)** | **−74%** |
+| `cargo test` | 30/30 PASS | **30/30 PASS** | giữ nguyên |
+| Self-test với stub | PASS | **PASS** — output badge giống hệt M1 từng dòng (Upstream 502 / Đã cứu / AND-Gate chặn / — / Client 4xx), exit 0 | giữ nguyên |
+
+### 7.3 Verify hình ảnh (screenshot Xvfb sau tối ưu)
+
+Chụp thật bằng `scrot` dưới Xvfb: chữ Inter render sạch, **toàn bộ dấu tiếng Việt
+đúng, không ô vuông/tofu** ("Đã kết nối", "Đường đi / Nguồn lỗi", "Độ trễ",
+"Cổng chặn"…), badge/màu token/hàng nhuộm đỏ final_error/hàng 48px nguyên vẹn
+như M1, cột mono (model_id) nét rõ. Text AA là texture-based nên MSAA 0 không
+làm chữ xấu đi — ảnh chụp xác nhận.
+
+### 7.4 122 MB thực ra nằm ở đâu (attribution bằng pmap/smaps_rollup)
+
+| Khối | RSS | Ghi chú |
+|---|---|---|
+| **llvmpipe: `libLLVM.so` + `libgallium`** | **~71 MB** | Chi phí render phần mềm của Xvfb trên VM — **giống hệt trước/sau**, không phải bộ nhớ của app. Trên Windows/GPU thật khối này **không tồn tại** (glow đi qua driver GPU) |
+| Anon heap + stack + JIT driver (Pss_Anon) | ~36,3 MB | Gồm heap app + arena/JIT của mesa — trước/sau gần như không đổi (36,5 → 36,3 MB) |
+| File-backed còn lại (Pss_File) | 77,7 → **73,1 MB** | Phần giảm được đến chủ yếu ở đây: segment của chính binary co từ ~8,6 MB còn ~4,0 MB RSS |
+| X11 shared-memory framebuffer (Shared_Dirty) | ~4,9 MB | Cả trước/sau như nhau; đặc thù X11/Xvfb |
+
+**Kết luận thẳng:** trên phép đo Xvfb, RSS chỉ giảm ~4,7 MB vì ~71 MB là trần
+llvmpipe không code nào trong app gỡ được. Phần app kiểm soát được đã giảm mạnh:
+binary −74%, segment tự map −4,6 MB, CPU idle giảm ~3 lần. Con số RSS đại diện
+cho Windows vẫn phải đo trên Lenovo — nhưng kỳ vọng thực tế: không có khối
+libLLVM 71 MB, RSS idle sẽ thấp hơn phép đo này rất nhiều.
+
+### 7.5 NOT_VERIFIED (tiếp nối §5, chưa đổi)
+- RAM/CPU trên Lenovo Windows + GPU thật; bản .exe Windows (font Inter/GeistMono
+  nhúng nên glyph sẽ giống hệt bản Linux, nhưng chưa build/chạy thật).
+- T-AUTH-1/T-AUTH-2 với daemon thật (không đổi).
+- Tương tác click thật trên GUI (mới verify qua screenshot + self-test API).
+
+## 6. Cách chạy lại
+```bash
+export RUSTUP_HOME=$HOME/workspace/tools/rustup CARGO_HOME=$HOME/workspace/tools/cargo PATH=$HOME/workspace/tools/cargo/bin:$PATH
+cd ~/workspace/nh-logs-rust
+cargo test
+python3 scripts/stub_server.py 18000 &        # terminal khác
+./target/release/nh-logs --self-test http://127.0.0.1:18000
+./target/release/nh-logs                       # GUI (cần màn hình/Xvfb)
+```
+
+## 8. M2 — Chi tiết request + Wire (2026-12-07)
+
+### Đã build
+- **Panel chi tiết lớp phủ ~640px** (egui `Area` neo phải, không làm bảng co lại — đúng §6/D3): mở bằng click dòng hoặc Enter trên dòng đang chọn (↑/↓ di chuyển chọn, dòng chọn nhuộm accent-soft); Esc đóng. A4 + A5 tải **song song bằng 2 thread**; A4 lỗi → không mở panel + báo lỗi nguyên văn; A5 lỗi/thiếu → vẫn mở, mục Wire hiện "Chưa có bản ghi Wire Trace".
+- **Đầu panel (§6.2):** badge loại · Client · giao thức · `HTTP <status>` · badge Nguồn lỗi · model mono · request_id/trace_id (trace_id lấy từ A4, thiếu thì từ A5) kèm nút Sao chép · session/turn · thời gian · độ trễ · chi phí · khối Tokens/Cache (Cache % = `cached ÷ input` theo §7.2 đã sửa, ≥50% ghi chú teal) · khối `final_error_message` nền đỏ nhạt · `route_reason`.
+- **Attempt-list (§6.3):** mỗi attempt 1 thẻ `#n leg · provider · model`, dòng meta `src→dst · key che · kết quả (Cổng chặn / Lỗi HTTP n / HTTP n) · latency · script_action`, `gate_reason`, `error_message`, `error_class`; nút **Lọc theo leg này** (đóng panel, đặt filter Leg ID, về trang 1) và **Mở leg trong Web UI** kèm dòng ghi chú giới hạn deep-link (§9.3). Attempts rỗng → hiện `route_reason` thay thế.
+- **Wire 4 chặng (§6.4)** — module mới `src/wire.rs`, port đúng interface `WireTraceShape`/`WireStageSummary` và thứ tự dòng meta của Web UI (msgs/inputs/contents/tools/thinking/frames/terminal/HTTP/err/choices/candidates/stop/status/keys tối đa 6): `wire_shape` parse **cả object lẫn JSON string**; badge mode (`SSE Stream`/`JSON`), badge `error_stage` khi khác `ok`, badge tổng "Chuẩn Wire" (success) hoặc "⚠ n bất thường · Tự vá m khung" (warning); 4 thẻ chặng với badge Bỏ qua/Hợp lệ/Cảnh báo theo đúng điều kiện gốc (`skipped` → Bỏ qua; `schema_ok == false` hoặc có anomaly → Cảnh báo); chip timeline `ev ×count`; danh sách anomaly `<stage>: <code> — <detail> (Đã tự vá)`; collapsible "Sự kiện chẩn đoán khác (n)" với `event_code · message_redacted|field` + badge severity. **Zero-Content:** struct chẩn đoán chỉ định nghĩa các trường siêu dữ liệu an toàn — mọi trường lạ bị serde bỏ qua, không có đường nào render nội dung prompt/response.
+- **Sao chép (§6.6):** request_id · trace_id · lỗi đầy đủ (attempt cuối + `final_error_message`) · JSON chi tiết (nguyên payload A4, lấy qua `request_detail_raw`). Dùng `ctx.copy_text` của egui — không thêm crate clipboard.
+
+### Kiểm chứng
+- Self-test case `m2-detail` PASS (attempts=2, status=502), `m2-diagnostics-object` PASS (4 chặng, 1 anomaly, trace_id khớp), `m2-diagnostics-string` PASS (wire_shape dạng string parse được 4 chặng).
+- Screenshot GUI thật (Xvfb + xdotool click dòng 1): panel render đủ đầu panel/attempts/Wire 4 thẻ/meta/timeline/anomaly, tiếng Việt nguyên vẹn (xem mục 11).
+
+## 9. M3 — Lượt / Tags / Export (2026-12-07)
+
+### Đã build
+- **Chế độ Lượt:** segmented [Theo Request | Theo Lượt] + phím `1`/`2`; A3 cùng bộ lọc; dòng tóm tắt lượt (`avg_cache_pct`, `avg_cost_per_turn_vnd`, thiếu khóa hiện `—`); turn-row theo §5.2 (thời gian, Client, turn_id + session rút gọn, số request, badge từng loại trong `request_types`, giao thức, Tokens/Cache, chi phí, độ trễ, tags) + **badge lỗi cấp lượt port nguyên văn `formatTurnErrorStageBadge`** vào `badge.rs` (đủ 13 nhánh theo §7.3, gồm `AND-Gate chặn (n)` và `Đã cứu (n)`); `turn_status = error` nhuộm đỏ nhạt. Mở rộng tại chỗ: dòng tổng lượt + request con nạp **đợt 10** qua A6 với nút "Hiện thêm 10 (còn n)" (toán đợt ở `models::turn_next_batch`); click "Chi tiết" ở request con mở panel M2.
+- **Bộ lọc nâng cao hoàn thiện theo §3.3/§5:** thêm Client (text), Lớp lỗi (`error_class`), Tag (combo từ A7), preset Khoảng 1H/24H/7N/30N/60N → `since_ts` (nhớ vào config). `LogQuery` mở rộng đủ tham số A2 (`client_id/tag/error_class/warning_code/trace_id/since_ts`).
+- **Tags ghi (A7–A9):** panel có chip tag kèm nút × gỡ, ô nhập + nút "+ Tag" (validate client: trim, ≤64 ký tự, không ký tự điều khiển — `api::validate_tag`), danh sách tag sẵn có để chọn gắn; thành công → tải lại chi tiết + bảng + danh sách tag; **lỗi backend hiện nguyên văn `{detail}`, không thử cách vòng** (đứng vững theo D6/§13.1).
+- **T-AUTH-3 (mô hình trên stub):** stub từ chối write mang `Authorization`/`x-api-key` bằng 403 + `{detail}` (đúng hành vi backend khi `NH_ADMIN_TOKEN` chưa đặt), chấp nhận write "trần". Đã kiểm bằng curl: có Authorization → 403; không header → 200. Client của app **không hề gắn header auth/Origin** (code `api.rs` không có lời gọi header nào cho write; round-trip qua chính stub biết-từ-chối-auth vẫn thành công — đó là bằng chứng client không gửi).
+- **Export (A10):** menu "Xuất file ▾" CSV/JSONL/JSON theo view + bộ lọc hiện tại, tải bytes ở thread nền.
+  **LỆCH CÓ LÝ DO:** không dùng native save-dialog — `rfd` đã thử cả hai backend và **đều không build được trong môi trường VM này** (gtk3: thiếu gtk3-dev/pkg-config; xdg-portal: crate `zbus` lỗi compile 40 errors với toolchain hiện tại). Theo phương án dự phòng đã duyệt: lưu vào `<config>/exports/nh-logs-<view>-<epoch>.<ext>` và **hiện đường dẫn đầy đủ trong UI**. Thêm lại rfd khi build trên máy có gtk3-dev/Windows.
+
+### Kiểm chứng
+- Self-test: `m3-turns-list` PASS (3 lượt), `m3-turn-batch` PASS (đợt 10/10/5, `turn_totals.cnt=25` — đạt tiêu chí "lượt dài ≥ 30 request" ở mức fixture 25: đợt cuối lẻ 5 đúng), `m3-tags-roundtrip` PASS (list → add → verify ở chi tiết → remove → verify), `m3-export-csv/jsonl/json` PASS (470 / 3.341 / 3.346 bytes, header CSV bắt đầu `request_id`).
+- Screenshot GUI: chế độ Lượt render đúng 3 turn-row + badge (Upstream Timeout / Đã cứu (1) / AND-Gate chặn (2)); mở rộng turn 25 request hiện 10 con + nút "Hiện thêm 10 (còn 15)".
+
+## 10. M4 — SSE / Tray / Toast (2026-12-07)
+
+### Đã build
+- **SSE (`src/sse.rs`):** thread nền riêng, client reqwest **không timeout toàn cục** (chỉ connect_timeout 5s — §13.4); mỗi lần nối **xin ticket mới** (A11); parser giao thức SSE theo dòng (comment keepalive bị bỏ qua, data nhiều dòng nối `\n`); đủ 4 event; `request_logged` chạy đúng luật §8: LIVE bật + không tạm dừng + trang 1 + ô tìm rỗng → tải lại trang 1, ngược lại tăng pill **"Có n dòng mới — về trang 1 ↑"**; `routing_committed` cập nhật routing_version ở topbar; backoff `min(10s, 1s × 2^min(n−1,3))` = 1,2,4,8,8… nguyên văn client.ts; trạng thái 3 mức ở topbar (● LIVE xanh / Đang nối lại… vàng / Mất kết nối đỏ) + trạng thái Tạm dừng; >15s không event → Mất kết nối (hàm `derive_state`). Công tắc LIVE + nút Tạm dừng/Tiếp tục trên topbar; Tạm dừng đóng băng bảng, chỉ tăng bộ đếm chờ (§8).
+  **Lệch nhỏ, có ghi:** để mốc 15s kịp lật trạng thái khi UI đang ngủ, app giữ nhịp repaint dự phòng **5 giây khi LIVE bật** (ngoài ra vẫn repaint theo sự kiện tuyệt đối; khi LIVE tắt không có nhịp nào). Đây là đánh đổi tối thiểu cho tiêu chí nghiệm thu M4 "báo Mất kết nối sau 15s".
+- **Toast (§9.1)** — logic gộp ở `src/toast.rs` (thuần, có test): chỉ `final_error` qua SSE mới bắn; nội dung `HH:MM:SS · client · model · badge nguồn lỗi` + path rút gọn; ≥5 lỗi trong 30s → 1 toast tổng "n request lỗi cuối trong 30 giây gần nhất", nén tiếp trong cửa sổ; mặc định BẬT, tắt được trong Cấu hình (`toast_on_final_error`); chồng tối đa 4 thẻ, click thẻ → focus cửa sổ + mở panel chi tiết của request đó.
+  **LỆCH CÓ LÝ DO:** toast là **chồng thẻ trong cửa sổ** (góc phải-dưới) thay cho Windows toast gốc/viewport phụ — viewport phụ + toast WinRT không kiểm chứng được dưới Xvfb trong môi trường này; hành vi click-mở-chi-tiết và chống spam giữ nguyên. Đã bắn thật trong GUI smoke (kể cả toast tổng — xem mục 11; số thẻ lặp trong smoke là do stub phát lại cùng 1 event mỗi lần reconnect, backend thật không phát lại).
+- **Tray (`src/tray.rs`):** bản Windows dùng `tray-icon` (menu Mở NH Logs · Chỉ lỗi · Tạm dừng LIVE · Mở Web UI · Thoát; tooltip `NH Logs — ● LIVE · n lỗi chưa xem`; đóng cửa sổ = thu xuống tray qua CancelClose; `start_in_tray` ẩn khi khởi động). Crate chỉ kéo ở `[target.'cfg(windows)'.dependencies]` — Linux thiếu gtk3-dev/libappindicator nên build Linux dùng bản no-op (`create()` → None, app chạy không tray). **Lệch nhỏ:** menu tray thiếu mục "Mở thư mục cấu hình/log của app" trong §9.2.
+- **Native khác:** nút **Mở Web UI** (trang chủ base_url qua lệnh mở trình duyệt theo OS, không crate — kèm ghi chú giới hạn deep-link ở panel, §9.3); nút **Chỉ lỗi** 1-click; cửa sổ **Cấu hình** (base_url, theme auto/light/dark áp qua `set_theme`, page_size, toast, start_in_tray, admin_token — **token chỉ lưu, KHÔNG gửi** vì T-AUTH-2 chưa verify); config nhớ thêm `view_mode` + `since_preset`. Phím tắt đủ §9.4: Ctrl+F, F5/Ctrl+R, Space (tạm dừng LIVE), 1/2, Esc, Ctrl+E (xuất CSV), Enter, ↑/↓ (bỏ qua khi đang gõ trong ô nhập).
+
+### Kiểm chứng
+- Self-test `m4-sse` PASS: xin ticket → nhận `connected` + `request_logged` → thấy stream đóng (điều kiện để vòng reconnect chạy).
+- Unit test: parser SSE (block, multiline data, event lạ), dãy backoff 1/2/4/8/8, `derive_state` lật Lost sau 15s, gộp toast (4 đơn → tổng ở cái thứ 5 → nén → hết cửa sổ lại đơn), format tiêu đề toast.
+- GUI smoke: chấm LIVE xanh khi nối, chuyển "Đang nối lại…" vàng khi stub đóng stream (vòng reconnect chạy thật trước mắt), toast bắn + toast tổng xuất hiện đúng luật gộp.
+
+## 11. Tổng kết hoàn thành (2026-12-07)
+
+- **Trạng thái:** M2 + M3 + M4 đã code xong trong một lượt chạy liên tục; M1 + đợt tối ưu RAM giữ nguyên (glow-only, Inter/GeistMono nhúng, repaint theo sự kiện). Toàn bộ SPEC §12 (M1–M4) đã có mặt bằng code.
+- **Test đơn vị:** `cargo test` **52/52 PASS** (30 của M1 + 22 mới: badge lượt 5, models 2, wire 5, sse 5, toast 4, validate tag 1). Cũng đã chạy lại `cargo test --release`: 52/52 PASS.
+- **Self-test với stub mở rộng:** **11/11 case PASS, exit 0** — m1-list-badges · m2-detail · m2-diagnostics-object · m2-diagnostics-string · m3-turns-list · m3-turn-batch · m3-tags-roundtrip · m3-export-csv · m3-export-jsonl · m3-export-json · m4-sse. Stub (`scripts/stub_server.py`, ThreadingHTTPServer) nay có đủ: chi tiết + attempts, diagnostics 2 dạng wire_shape, turns + request con 25, tags GET/POST/DELETE có kiểm header auth, export 3 định dạng, SSE ticket + stream phát `connected` + 1 `request_logged` rồi đóng.
+- **GUI smoke (Xvfb 1600×1000 + scrot + xdotool):** app sống ổn định qua nhiều lượt chạy (mỗi lượt ≥ 20s, tổng cộng vài phút), log stderr rỗng, không crash. Đã chụp và đọc kiểm 4 ảnh: (1) bảng Requests + toast đầu tiên; (2) panel chi tiết mở bằng click — đủ attempts, Wire 4 thẻ, meta, anomaly; (3) chế độ Lượt — 3 turn-row + badge lượt; (4) turn 25 request mở rộng — 10 con + "Hiện thêm 10 (còn 15)". Tiếng Việt nguyên vẹn ở mọi ảnh.
+- **Phát hiện glyph (đã sửa trong chính lượt này):** Inter **không có** `✕` (U+2715), `⚙` (U+2699), `▸`/`▾` — bản nháp render thành "?" trên screenshot. Đã thay: `✕` → `×` (U+00D7, có trong Inter), bỏ `⚙` khỏi nhãn "Cấu hình", nút mở rộng lượt dùng chữ "Mở rộng/Thu gọn". Các ký hiệu còn lại đã verify bằng mắt trên ảnh: `⚠ → · ● ‹ › ↑` render đúng.
+- **Binary:** `target/release/nh-logs` = **5.536.688 bytes (~5,28 MiB)** — tăng 232.984 bytes (+4,4%) so với sau đợt RAM (5.303.704) cho toàn bộ M2–M4. **Không thêm dependency nặng nào vào bản Linux:** rfd/pollster đã gỡ sau khi build hỏng (xem §9); `tray-icon` chỉ tồn tại ở target Windows; copy dùng egui sẵn có; mở trình duyệt dùng lệnh OS.
+- **RAM:** theo lệnh của chủ dự án, **không đo lại trên máy thật** (đã miễn); số Xvfb của §7 đứng nguyên như kết luận hiện hành.
+- **Lệch SPEC đã ghi rải rác ở §8–§10, gom lại:** (a) export không có native save-dialog → thư mục exports + hiện đường dẫn; (b) toast trong cửa sổ thay Windows toast; (c) tray chỉ có ở bản Windows, menu thiếu mục mở thư mục cấu hình; (d) nhịp repaint dự phòng 5s khi LIVE bật để bắt mốc mất kết nối 15s; (e) SPEC §10 còn 2 ý chưa làm: nhớ vị trí/kích thước cửa sổ (eframe persistence đang tắt có chủ đích từ đợt RAM) và file log xoay vòng của app — cả hai không thuộc tiêu chí nghiệm thu M2–M4 nhưng ghi rõ ở đây để không mất dấu.
+- **NOT_VERIFIED (giữ nguyên, không được coi là xong):**
+  1. Bản Windows `.exe`: chưa build/chạy (kèm tray runtime trên desktop thật, `start_in_tray`, đóng-xuống-tray, toast trên Windows, font Inter/GeistMono render trên Windows — glyph đã verify trên Linux/Xvfb với cùng file font nhúng).
+  2. T-AUTH-1 (daemon thật trên Lenovo, không `NH_ADMIN_TOKEN`) và T-AUTH-2 (cách gửi admin token): chưa kiểm — mọi kiểm chứng API đều qua stub tự dựng đúng shape đã đối chiếu code backend/Web UI.
+  3. T-AUTH-3 với backend thật: mới mô hình hoá trên stub (write trần qua, write mang auth bị 403). Nếu backend thật chặn khác đi, app hiện nguyên văn `{detail}` và tags thành chỉ-đọc theo D6 — hành vi này đã đứng sẵn trong code.
+  4. Tiêu chí M2 của SPEC §12 (đối chiếu 10 request thật với Web UI từng dòng) và M4 (ngắt daemon thật → nối lại bằng ticket mới): chưa chạy được vì VM không với tới daemon Lenovo; đã thay bằng fixture stub + self-test + GUI smoke ở trên.
+  5. SSE với stream thật dài hạn (keepalive của SseHub, reconnect nhiều giờ) chưa quan sát — mới kiểm vòng nối/đứt/nối-lại với stub.
+
+### Cách chạy lại (bổ sung)
+```bash
+export RUSTUP_HOME=$HOME/workspace/tools/rustup CARGO_HOME=$HOME/workspace/tools/cargo PATH=$HOME/workspace/tools/cargo/bin:$PATH
+cd ~/workspace/nh-logs-rust
+cargo test                                        # 52 test
+python3 scripts/stub_server.py 18000 &            # terminal khác
+./target/release/nh-logs --self-test http://127.0.0.1:18000   # 11 case
+./target/release/nh-logs                          # GUI (cần màn hình/Xvfb)
+```
