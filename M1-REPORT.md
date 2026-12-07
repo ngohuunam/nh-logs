@@ -252,3 +252,13 @@ Hai lượt probe bằng pytest chạy trên máy Lenovo (import-time, ghi JSON 
 - Bản build windows-gnu tại VM dùng cho kiểm PE subsystem; bản phát hành chính thức vẫn do CI windows-latest (MSVC) build khi đẩy tag — đợt này **chưa push/tag/release** theo lệnh (chỉ commit local, version giữ 0.1.1 trong Cargo.toml; "v0.1.2" là tên đợt sửa).
 - Quy tắc humanize độ trễ suy từ cặp số ảnh chụp (không đọc được nguồn nh-ui) — các biên hiếm (đúng 60s, >1h) theo cùng quy tắc làm tròn 1 thập phân, chưa có mẫu Web đối chiếu.
 - Số đếm chip trên Web UI có lệch nội bộ (129 vs 75) chưa rõ nguyên nhân — xem ghi chú mục 13.2.4.
+
+### 13.4 Đợt v0.1.2b — Hàng mỏng còn 2/3 (lệnh chủ dự án 2026-12-07)
+
+Chủ dự án xem ảnh smoke v0.1.2 và chốt: hàng **vẫn quá dày — mỏng bằng 2/3**, tức 38px → **25px**. Đã làm:
+
+- `ROW_H` bảng Requests **38.0 → 25.0**. Không phải giảm cỡ chữ: chữ lớn nhất trong hàng là 12px (line ~17px), badge/chip ~19px — vẫn lọt trong 25px, dấu tiếng Việt không bị cắt (kiểm pixel ở crop 2×: "Đứt luồng SSE", "Đường", "0đ" nguyên vẹn; chip TEXT + TOOL / sess / ⚠ Wire / tag đều nằm gọn trong hàng).
+- **Bẫy pitch:** đo pixel trên smoke cho thấy pitch thực tế ban đầu là ~50px chứ không phải 38 — egui cộng `item_spacing.y` mặc định (3px × 2) + `Separator` mặc định (spacing 6px) vào mỗi hàng. Chỉ đổi hằng số thì pitch mới 37px (chưa đạt 2/3 phần nhìn thấy). Đã xử lý trong phạm vi bảng: `item_spacing.y = 0` trong ScrollArea của bảng Requests và Lượt, separator của bảng dùng `Separator::spacing(0.0)` (đường kẻ còn 1px). **Pitch đo lại trên ảnh smoke cuối: đúng 25px/hàng** (38 dòng liên tiếp đều 25).
+- Hàng **Lượt** đồng bộ: bỏ khối dọc 2 dòng turn/session → gộp 1 dòng `turn · session …` (hover xem đầy đủ), margin dọc frame 4px → 1px; pitch Lượt ~27px (nút "Mở rộng" là phần tử cao nhất), badge VISION/TEXT + TOOL và badge lỗi nằm gọn.
+- Kiểm chứng: `cargo test` **60/60 PASS** (không test nào khoá chiều cao hàng cũ), self-test **14/14 PASS** exit 0, GUI smoke Xvfb 1600×900 cùng dataset 40 dòng như v0.1.2: ảnh `/tmp/nh-logs-v12b-smoke.png` — 40 dòng lọt gần trọn một màn hình (trước ~17 dòng), mật độ đã mỏng hơn cả Web UI (~33px). Ghi chú môi trường: VM mất gói `libxkbcommon-x11-0` sau thay máy (bài học cũ) — smoke chạy bằng cách trích .deb vào /tmp + `LD_LIBRARY_PATH`, không cài hệ thống.
+- Commit local, **chưa push/tag/bump version** (Cargo.toml giữ 0.1.1) — chờ lệnh phát hành.

@@ -1650,6 +1650,9 @@ impl NhLogsApp {
         // gian 1 dòng, cột Đường đi co giãn lấp đầy bề ngang cửa sổ, 3 cột
         // số (Tokens / Độ trễ / Chi phí) căn phải. Cột cố định giữ gọn để
         // cửa sổ hẹp không bị dồn cục, cửa sổ rộng không thừa khoảng trống.
+        // Đợt v0.1.2b (lệnh chủ dự án 2026-12-07): hàng mỏng còn 2/3 —
+        // 38px → 25px; chữ hàng lớn nhất 12px (line ~17px) và badge
+        // (~19px) vẫn lọt trong 25px, không phải giảm cỡ chữ.
         let avail = ui.available_width();
         // [thời gian, loại, client, model, giao thức, tokens, độ trễ, chi phí, tags]
         let fixed = [124.0f32, 94.0, 106.0, 130.0, 62.0, 262.0, 62.0, 58.0, 84.0];
@@ -1660,9 +1663,13 @@ impl NhLogsApp {
             fixed[8],
         ];
         let headers = ["Thời gian", "Loại", "Client", "Model", "Giao thức", "Đường đi / Nguồn lỗi", "Tokens / Cache", "Độ trễ", "Chi phí", "Tags"];
-        const ROW_H: f32 = 38.0;
+        const ROW_H: f32 = 25.0;
         let mut clicked: Option<usize> = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            // Pitch hàng = ROW_H + separator: spacing dọc mặc định của egui
+            // cộng ~12px/hàng (đo pixel trên smoke v0.1.2b lần 1: pitch 37
+            // khi ROW_H 25) — về 0 để pitch thật ≈ 26px như lệnh 25px.
+            ui.spacing_mut().item_spacing.y = 0.0;
             ui.horizontal(|ui| {
                 for (i, h) in headers.iter().enumerate() {
                     let right = matches!(i, 6 | 7 | 8);
@@ -1676,7 +1683,9 @@ impl NhLogsApp {
                     });
                 }
             });
-            ui.separator();
+            // Separator spacing mặc định 6px của egui cũng tính vào pitch —
+            // spacing 0 để đường kẻ chỉ còn 1px (pitch hàng = 25 + 1).
+            ui.add(egui::Separator::default().spacing(0.0));
             let dark = ui.visuals().dark_mode;
             for (idx, item) in self.items.iter().enumerate() {
                 let is_final_error = item.outcome_category == "final_error";
@@ -1787,7 +1796,7 @@ impl NhLogsApp {
                 if resp.clicked() {
                     clicked = Some(idx);
                 }
-                ui.separator();
+                ui.add(egui::Separator::default().spacing(0.0));
             }
         });
         if let Some(idx) = clicked {
@@ -1805,6 +1814,7 @@ impl NhLogsApp {
         let mut open_child: Option<String> = None;
         let dark = ui.visuals().dark_mode;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for turn in &self.turns {
                 let key = turn_key(turn);
                 let is_error = turn.turn_status == "error";
@@ -1815,7 +1825,10 @@ impl NhLogsApp {
                 };
                 let expanded = self.expanded_turn.as_deref() == Some(key.as_str());
                 let turn_pct = turn.cache_pct.or_else(|| format::calc_cache_pct(turn.input_tokens, turn.cached_tokens));
-                egui::Frame::none().fill(fill).inner_margin(egui::Margin::symmetric(6.0, 4.0)).show(ui, |ui| {
+                // Đợt v0.1.2b: hàng Lượt cũng mỏng như hàng Requests (25px) —
+                // margin dọc 1px + turn/session gộp 1 dòng (trước là khối
+                // dọc 2 dòng làm hàng phình ~40px).
+                egui::Frame::none().fill(fill).inner_margin(egui::Margin::symmetric(6.0, 1.0)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         // Nút chữ thay ký hiệu ▸/▾: Inter không có 2 glyph này
                         // (render thành "?") — đã kiểm chứng bằng screenshot.
@@ -1825,11 +1838,12 @@ impl NhLogsApp {
                         ui.label(RichText::new(format::format_time_line(turn.started_at)).monospace().size(11.5));
                         let full: &str = if turn.client_label.is_empty() { &turn.client_id } else { &turn.client_label };
                         badge_ui(ui, &format::truncate_middle(full, 16, 7, 5), BadgeVariant::Info, full);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(format::truncate_middle(&turn.turn_id, 18, 10, 6)).monospace().size(11.0))
-                                .on_hover_text(format!("turn {} · session {}", turn.turn_id, turn.session_id));
-                            ui.label(RichText::new(format!("session {}", format::truncate_middle(&turn.session_id, 16, 7, 5))).size(11.0).color(ui.visuals().weak_text_color()));
-                        });
+                        ui.label(RichText::new(format!(
+                            "{} · session {}",
+                            format::truncate_middle(&turn.turn_id, 18, 10, 6),
+                            format::truncate_middle(&turn.session_id, 16, 7, 5)
+                        )).monospace().size(11.0))
+                            .on_hover_text(format!("turn {} · session {}", turn.turn_id, turn.session_id));
                         ui.label(format!("{} request", format::format_number(turn.request_count)));
                         for rt in &turn.request_types {
                             chain_badge(ui, rt);
