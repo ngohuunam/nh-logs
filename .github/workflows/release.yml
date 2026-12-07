@@ -1,0 +1,54 @@
+name: Release (Windows x64)
+
+# Release bản Windows x64 khi đẩy tag v* (version khớp Cargo.toml).
+# workflow_dispatch: build + release từ version trong Cargo.toml của nhánh được chọn.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve version
+        id: v
+        shell: bash
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Version: $VERSION (tag v$VERSION)"
+
+      - name: cargo build --release
+        run: cargo build --release
+
+      - name: Verify + rename exe
+        shell: bash
+        run: |
+          ls -la target/release/nh-logs.exe
+          cp target/release/nh-logs.exe "nh-logs-v${{ steps.v.outputs.version }}-windows-x64.exe"
+          ls -la "nh-logs-v${{ steps.v.outputs.version }}-windows-x64.exe"
+
+      - name: Create / update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.v.outputs.version }}"
+          ASSET="nh-logs-v${{ steps.v.outputs.version }}-windows-x64.exe"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG da ton tai — upload lai asset (clobber)."
+            gh release upload "$TAG" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "nh-logs $TAG — Windows x64" \
+              --notes "App Rust native (egui/eframe, glow) xem Logs NH Router — thay trang Logs Web UI cho nhe RAM. Ban v0.1.0 gom M1–M4: bang Requests + loc, panel chi tiet + Wire 4 chang, tab Luot, tags (ghi duy nhat), export CSV/JSONL/JSON, SSE LIVE, toast loi final_error, tray Windows. Luu y: ban build tren CI chua chay thu tren desktop that (tray/toast runtime = NOT_VERIFIED); app chi doc log qua API daemon NH Router tai 127.0.0.1:8000, khong gui header auth."
+          fi
