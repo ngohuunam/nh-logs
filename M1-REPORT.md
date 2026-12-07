@@ -262,3 +262,7 @@ Chủ dự án xem ảnh smoke v0.1.2 và chốt: hàng **vẫn quá dày — m�
 - Hàng **Lượt** đồng bộ: bỏ khối dọc 2 dòng turn/session → gộp 1 dòng `turn · session …` (hover xem đầy đủ), margin dọc frame 4px → 1px; pitch Lượt ~27px (nút "Mở rộng" là phần tử cao nhất), badge VISION/TEXT + TOOL và badge lỗi nằm gọn.
 - Kiểm chứng: `cargo test` **60/60 PASS** (không test nào khoá chiều cao hàng cũ), self-test **14/14 PASS** exit 0, GUI smoke Xvfb 1600×900 cùng dataset 40 dòng như v0.1.2: ảnh `/tmp/nh-logs-v12b-smoke.png` — 40 dòng lọt gần trọn một màn hình (trước ~17 dòng), mật độ đã mỏng hơn cả Web UI (~33px). Ghi chú môi trường: VM mất gói `libxkbcommon-x11-0` sau thay máy (bài học cũ) — smoke chạy bằng cách trích .deb vào /tmp + `LD_LIBRARY_PATH`, không cài hệ thống.
 - Commit local, **chưa push/tag/bump version** (Cargo.toml giữ 0.1.1) — chờ lệnh phát hành.
+
+### 13.5 Phát hành v0.1.2 (2026-12-07)
+
+- **Đã phát hành:** toàn bộ đợt sửa §13 (gồm §13.4 hàng 25px) ra mắt ở bản **v0.1.2** — https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.2 (asset `nh-logs-v0.1.2-windows-x64.exe` do CI windows-latest build từ tag `v0.1.2`).
