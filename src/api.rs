@@ -4,11 +4,39 @@
 //! `Authorization`, `x-api-key`, `x-goog-api-key`, `x-agent-id`, `x-agent-token`
 //! — backend chủ động từ chối chúng khi NH_ADMIN_TOKEN chưa đặt.
 //! Chỉ dùng GET an toàn + loopback.
+//!
+//! HỢP ĐỒNG SAME-ORIGIN (xác minh trên daemon thật v0.7.13, probe 2026-12-07;
+//! nguồn: atom `L0_foundation/principal_auth::verify_same_origin_csrf`):
+//! mọi method KHÔNG an toàn (POST/DELETE) bắt buộc khai báo same-origin —
+//! ít nhất một trong Origin (netloc == Host), Referer, hoặc
+//! `Sec-Fetch-Site: same-origin`. Trình duyệt tự gửi các header này nên Web UI
+//! qua; client trần (không header) bị 403 "Same-origin CSRF failed" — đây là
+//! nguyên nhân SSE chết trên bản v0.1.1. App tự khai `Origin: <base_url>` +
+//! `Sec-Fetch-Site: same-origin` cho POST/DELETE: khai báo ĐÚNG sự thật (app
+//! là client first-party của chính daemon tại origin đó, netloc == Host) —
+//! đúng cơ chế backend thiết kế cho client cùng origin, không phải lách luật.
 
 use crate::models::{
-    HealthResponse, LogDiagnosticsResponse, LogListResponse, LogRequestItem, LogTurnListResponse,
-    TurnRequestsResponse,
+    HealthResponse, LogDiagnosticsResponse, LogFacets, LogListResponse, LogRequestItem,
+    LogTurnListResponse, TurnRequestsResponse,
 };
+
+/// Origin (scheme://authority) của base_url — dùng cho header Origin.
+/// "http://127.0.0.1:8000/" -> "http://127.0.0.1:8000"; base có path phụ
+/// thì cắt tại '/' đầu tiên sau authority.
+pub fn origin_of(base_url: &str) -> String {
+    let b = base_url.trim().trim_end_matches('/');
+    match b.find("://") {
+        Some(i) => {
+            let rest = &b[i + 3..];
+            match rest.find('/') {
+                Some(j) => b[..i + 3 + j].to_string(),
+                None => b.to_string(),
+            }
+        }
+        None => b.to_string(),
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct LogQuery {
@@ -27,6 +55,16 @@ pub struct LogQuery {
     pub trace_id: String,
     /// Mốc thời gian dưới (epoch giây) từ preset khoảng; None = tất cả.
     pub since_ts: Option<f64>,
+    // Cờ triage miền — tên param đúng backend v0.7.13
+    // (atom http_logs_filter_params::parse_request_log_filters, xác minh
+    // bằng probe thật 2026-12-07). True -> gửi "<param>=1".
+    pub has_failover: bool,
+    pub has_drift: bool,
+    pub has_warnings: bool,
+    pub has_turn_limit: bool,
+    pub has_rc11_recovery: bool,
+    pub protocol_bridged: bool,
+    pub exclude_disconnected: bool,
 }
 
 impl LogQuery {
@@ -70,6 +108,19 @@ impl LogQuery {
         if let Some(ts) = self.since_ts {
             params.push(("since_ts".into(), format!("{ts:.0}")));
         }
+        for (on, name) in [
+            (self.has_failover, "has_failover"),
+            (self.has_drift, "has_drift"),
+            (self.has_warnings, "has_warnings"),
+            (self.has_turn_limit, "has_turn_limit"),
+            (self.has_rc11_recovery, "has_rc11_recovery"),
+            (self.protocol_bridged, "protocol_bridged"),
+            (self.exclude_disconnected, "exclude_disconnected"),
+        ] {
+            if on {
+                params.push((name.into(), "1".into()));
+            }
+        }
         params
     }
 
@@ -79,6 +130,23 @@ impl LogQuery {
             .map(|(k, v)| format!("{}={}", k, urlencode(v)))
             .collect::<Vec<_>>()
             .join("&")
+    }
+
+    /// Bản sao cho GET /api/logs/facets: giữ các lọc "nền" (q, khoảng, leg,
+    /// client, tag, lớp lỗi...) nhưng BỎ outcome + cờ triage — để số đếm trên
+    /// chip phản ánh các lọc còn lại và người dùng thấy được số của mọi lựa
+    /// chọn chưa bật (kiểu faceted search chuẩn).
+    pub fn facets_variant(&self) -> LogQuery {
+        let mut q = self.clone();
+        q.outcome = String::new();
+        q.has_failover = false;
+        q.has_drift = false;
+        q.has_warnings = false;
+        q.has_turn_limit = false;
+        q.has_rc11_recovery = false;
+        q.protocol_bridged = false;
+        q.exclude_disconnected = false;
+        q
     }
 }
 
@@ -235,6 +303,15 @@ impl ApiClient {
         ))
     }
 
+    /// Facets cho số đếm chip (chỉ dùng bản facets_variant của query).
+    pub fn facets(&self, q: &LogQuery) -> Result<LogFacets, String> {
+        self.get_json(&format!(
+            "{}/api/logs/facets?{}",
+            self.base_url,
+            q.query_string(false)
+        ))
+    }
+
     /// A7 — danh sách tag sẵn có: `{tags: [{tag}]}`.
     pub fn tags_list(&self) -> Result<Vec<String>, String> {
         #[derive(serde::Deserialize)]
@@ -246,10 +323,10 @@ impl ApiClient {
         Ok(r.tags.into_iter().map(|t| t.tag).filter(|t| !t.is_empty()).collect())
     }
 
-    /// A8 — gắn tag. GHI DUY NHẤT của app. Gửi "trần" như Web UI: body JSON
-    /// `{tag}`, KHÔNG header auth, KHÔNG Origin (reqwest mặc định không gửi
-    /// Origin). Lỗi backend (kể cả CSRF) được trả nguyên văn {detail} —
-    /// app không thử cách vòng (SPEC §13.1 / quyết định D6).
+    /// A8 — gắn tag. GHI DUY NHẤT của app: body JSON `{tag}`, KHÔNG header
+    /// auth, KÈM khai báo same-origin (Origin + Sec-Fetch-Site) theo hợp
+    /// đồng CSRF của backend — thiếu là 403 trên daemon thật (xem đầu file).
+    /// Lỗi backend còn lại được trả nguyên văn {detail}.
     pub fn add_tag(&self, request_id: &str, tag: &str) -> Result<(), String> {
         let url = format!(
             "{}/api/logs/requests/{}/tags",
@@ -259,6 +336,8 @@ impl ApiClient {
         let resp = self
             .http
             .post(&url)
+            .header("Origin", origin_of(&self.base_url))
+            .header("Sec-Fetch-Site", "same-origin")
             .json(&serde_json::json!({ "tag": tag }))
             .send()
             .map_err(|e| format!("Không kết nối được {}: {e}", self.base_url))?;
@@ -281,6 +360,8 @@ impl ApiClient {
         let resp = self
             .http
             .delete(&url)
+            .header("Origin", origin_of(&self.base_url))
+            .header("Sec-Fetch-Site", "same-origin")
             .send()
             .map_err(|e| format!("Không kết nối được {}: {e}", self.base_url))?;
         let status = resp.status();
@@ -337,11 +418,17 @@ impl ApiClient {
 }
 
 impl SseClient {
-    /// A11 bước 1: xin ticket dùng 1 lần. POST {} như Web UI, không header auth.
+    /// A11 bước 1: xin ticket dùng 1 lần (hạn 30s, dùng 1 lần — SseTicketStore).
+    /// POST {} như Web UI, không header auth, KÈM khai báo same-origin —
+    /// thiếu header này daemon thật trả 403 "Same-origin CSRF failed"
+    /// (nguyên nhân SSE chết ở v0.1.1; probe 2026-12-07 xác minh có header
+    /// thì 200 + stream `connected` chảy bình thường).
     pub fn sse_ticket(&self) -> Result<String, String> {
         let resp = self
             .http
             .post(format!("{}/api/sse/ticket", self.base_url))
+            .header("Origin", origin_of(&self.base_url))
+            .header("Sec-Fetch-Site", "same-origin")
             .json(&serde_json::json!({}))
             .send()
             .map_err(|e| format!("Không xin được SSE ticket: {e}"))?;
@@ -417,6 +504,33 @@ mod tests {
         assert!(validate_tag(&"x".repeat(65)).is_err());
         assert!(validate_tag("a\u{7}b").is_err()); // ký tự điều khiển
         assert!(validate_tag("a\nb").is_err());
+    }
+    #[test]
+    fn origin_extraction() {
+        assert_eq!(origin_of("http://127.0.0.1:8000"), "http://127.0.0.1:8000");
+        assert_eq!(origin_of("http://127.0.0.1:8000/"), "http://127.0.0.1:8000");
+        assert_eq!(origin_of("http://localhost:9000/sub/path"), "http://localhost:9000");
+        assert_eq!(origin_of("https://example.com"), "https://example.com");
+    }
+    #[test]
+    fn triage_params_in_query() {
+        let mut q = LogQuery { page: 1, page_size: 50, ..Default::default() };
+        let plain = q.query_string(true);
+        assert!(!plain.contains("has_failover"), "mặc định không gửi cờ: {plain}");
+        q.has_failover = true;
+        q.protocol_bridged = true;
+        q.exclude_disconnected = true;
+        let s = q.query_string(true);
+        assert!(s.contains("has_failover=1"), "{s}");
+        assert!(s.contains("protocol_bridged=1"), "{s}");
+        assert!(s.contains("exclude_disconnected=1"), "{s}");
+        assert!(!s.contains("has_drift"), "{s}");
+        // facets_variant bỏ outcome + cờ triage, giữ q/khoảng
+        q.outcome = "final_error".into();
+        let f = q.facets_variant();
+        assert!(f.outcome.is_empty() && !f.has_failover && !f.protocol_bridged);
+        let fs = f.query_string(false);
+        assert!(!fs.contains("outcome=") && !fs.contains("has_failover"), "{fs}");
     }
     #[test]
     fn urlencode_basic() {

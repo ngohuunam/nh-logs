@@ -201,6 +201,35 @@ fn connect_and_read(
     }
 }
 
+/// Chu kỳ poll dự phòng khi SSE hỏng.
+pub const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Điều kiện poll dự phòng (hàm thuần để test): LIVE bật + không tạm dừng +
+/// SSE KHÔNG ở trạng thái Connected + đang ở trang 1 + không mở panel chi
+/// tiết + không có chữ tìm kiếm (đúng các luật làm mới LIVE hiện hành) +
+/// đã qua chu kỳ 10s kể từ lần poll trước. SSE nối lại được là poll tự tắt
+/// (điều kiện `connected` sai ngay).
+#[derive(Debug, Clone, Copy)]
+pub struct PollGate {
+    pub live_on: bool,
+    pub paused: bool,
+    pub connected: bool,
+    pub page: i64,
+    pub panel_open: bool,
+    pub has_search: bool,
+    pub since_last_poll: Duration,
+}
+
+pub fn should_fallback_poll(g: &PollGate) -> bool {
+    g.live_on
+        && !g.paused
+        && !g.connected
+        && g.page == 1
+        && !g.panel_open
+        && !g.has_search
+        && g.since_last_poll >= FALLBACK_POLL_INTERVAL
+}
+
 /// Trạng thái kết nối suy từ mốc sự kiện cuối (SPEC §3.4): > 15s không có
 /// event nào (kể cả keepalive nối được) trong lúc đáng lẽ đang nối → Lost.
 pub fn derive_state(last_event_at: Option<Instant>, now: Instant, reported: ConnState) -> ConnState {
@@ -268,6 +297,29 @@ mod tests {
     fn unknown_event_ignored() {
         let block = RawSseBlock { event: "ping".into(), data: "{}".into() };
         assert!(decode_event(&block).is_none());
+    }
+
+    #[test]
+    fn fallback_poll_gate() {
+        let ok = PollGate {
+            live_on: true,
+            paused: false,
+            connected: false,
+            page: 1,
+            panel_open: false,
+            has_search: false,
+            since_last_poll: Duration::from_secs(10),
+        };
+        assert!(should_fallback_poll(&ok));
+        // từng điều kiện lật một đều tắt poll
+        assert!(!should_fallback_poll(&PollGate { live_on: false, ..ok }));
+        assert!(!should_fallback_poll(&PollGate { paused: true, ..ok }));
+        assert!(!should_fallback_poll(&PollGate { connected: true, ..ok }));
+        assert!(!should_fallback_poll(&PollGate { page: 2, ..ok }));
+        assert!(!should_fallback_poll(&PollGate { panel_open: true, ..ok }));
+        assert!(!should_fallback_poll(&PollGate { has_search: true, ..ok }));
+        assert!(!should_fallback_poll(&PollGate { since_last_poll: Duration::from_secs(9), ..ok }));
+        assert!(should_fallback_poll(&PollGate { since_last_poll: Duration::from_secs(11), ..ok }));
     }
 
     #[test]

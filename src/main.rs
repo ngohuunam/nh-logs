@@ -1,6 +1,11 @@
 //! nh-logs — app Rust native xem Logs NH Router (M1 spike).
 //! Chế độ thường: mở GUI egui. Chế độ `--self-test [base_url]`: chạy headless,
 //! gọi /health + /api/logs/requests rồi in kết quả, không mở GUI.
+//!
+//! Trên Windows bản release dùng GUI subsystem — KHÔNG mở cửa sổ console
+//! (cmd) đi kèm app (bản v0.1.1 bị lỗi này). Hệ quả: `--self-test` trên
+//! Windows không có stdout — self-test là công cụ dev, chạy trên Linux/macOS.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod api;
 mod app;
@@ -257,6 +262,42 @@ fn run_self_test(args: &[String]) -> i32 {
         }
     }
 
+    // ---- v0.1.2: facets cho số đếm chip ----
+    match client.facets(&query.facets_variant()) {
+        Ok(f) => {
+            let ok = f.total == 5
+                && f.outcome_count("success") == 1
+                && f.outcome_count("final_error") == 1
+                && f.outcome_count("recovered") == 1
+                && f.outcome_count("gate_blocked_all") == 1
+                && f.counters.has_warnings == 2
+                && f.counters.has_drift == 1
+                && f.counters.has_failover == 1;
+            book.case("v12-facets", ok, &format!("total={} warnings={} drift={}", f.total, f.counters.has_warnings, f.counters.has_drift));
+        }
+        Err(e) => book.case("v12-facets", false, &e),
+    }
+
+    // ---- v0.1.2: CSRF — POST ticket TRẦN (không Origin) phải bị 403 ----
+    {
+        let raw = reqwest::blocking::Client::new()
+            .post(format!("{base}/api/sse/ticket"))
+            .json(&serde_json::json!({}))
+            .send();
+        match raw {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().unwrap_or_default();
+                let ok = status.as_u16() == 403 && body.contains("Same-origin CSRF failed");
+                book.case("v12-sse-csrf-negative", ok, &format!("status={status} body={body:.60}"));
+            }
+            Err(e) => book.case("v12-sse-csrf-negative", false, &format!("{e}")),
+        }
+    }
+
+    // ---- v0.1.2: SSE hỏng (stub control) -> cổng poll dự phòng mở ----
+    book.case("v12-sse-fail-fallback", self_test_sse_fail(&base), "events 500 -> should_fallback_poll = true");
+
     // ---- M4: SSE — ticket, connected + request_logged, server đóng ----
     book.case("m4-sse", self_test_sse(&base), "connected + request_logged + đóng stream");
 
@@ -267,6 +308,46 @@ fn run_self_test(args: &[String]) -> i32 {
         eprintln!("SELF-TEST FAIL: {} case hỏng", book.failures);
         1
     }
+}
+
+/// Bật chế độ hỏng SSE trên stub qua /__control, kiểm: ticket vẫn xin được
+/// nhưng mở stream thất bại, và hàm quyết định poll dự phòng (cùng hàm app
+/// dùng trong update loop) trả true với trạng thái "SSE mất kết nối".
+/// Luôn tắt lại chế độ hỏng trước khi trả về để case m4-sse sau chạy sạch.
+fn self_test_sse_fail(base: &str) -> bool {
+    let http = reqwest::blocking::Client::new();
+    let set_fail = |on: bool| -> bool {
+        http.post(format!("{base}/__control"))
+            .json(&serde_json::json!({ "sse_fail": on }))
+            .send()
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+    };
+    if !set_fail(true) {
+        return false;
+    }
+    let result = (|| {
+        let client = ApiClient::new_sse(base).ok()?;
+        let ticket = client.sse_ticket().ok()?; // ticket không bị ảnh hưởng
+        if client.open_events(&ticket).is_ok() {
+            return None; // stream mở được trong chế độ hỏng = sai
+        }
+        let gate = sse::PollGate {
+            live_on: true,
+            paused: false,
+            connected: false,
+            page: 1,
+            panel_open: false,
+            has_search: false,
+            since_last_poll: std::time::Duration::from_secs(10),
+        };
+        if !sse::should_fallback_poll(&gate) {
+            return None;
+        }
+        Some(())
+    })();
+    let reset_ok = set_fail(false);
+    result.is_some() && reset_ok
 }
 
 /// SSE self-test: xin ticket, đọc stream ở thread riêng, chờ nhận đủ

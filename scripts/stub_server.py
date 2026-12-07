@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-"""Stub server cho nh-logs (M1–M4): trả fixture đúng shape API thật của
-NH Router — requests, chi tiết, diagnostics (wire_shape object + string),
-turns + request con nạp đợt, tags (ghi có kiểm header auth), export 3 dạng,
-SSE ticket + stream sự kiện.
+"""Stub server cho nh-logs (M1–M4 + đợt v0.1.2): trả fixture đúng shape API
+thật của NH Router — requests, chi tiết, diagnostics (wire_shape object +
+string), turns + request con nạp đợt, tags, export 3 dạng, facets, SSE
+ticket + stream sự kiện.
 
-Shape lấy từ ui/src/screens/screen-logs.ts của nh-router.
+Đợt v0.1.2 mô hình ĐÚNG daemon thật v0.7.13 (probe qua bridge 2026-12-07):
+- Mọi POST/DELETE thiếu khai báo same-origin (Origin khớp Host, hoặc
+  Sec-Fetch-Site: same-origin, hoặc Referer khớp Host) -> 403
+  {"detail":"Same-origin CSRF failed"} — đúng atom principal_auth.
+- Ticket SSE dùng 1 lần: GET /api/events thiếu/sai ticket -> 401
+  {"detail":"Missing, expired, or used SSE ticket"}.
+- POST /__control {"sse_fail": true|false} bật/tắt chế độ hỏng SSE
+  (/api/events -> 500) để self-test kiểm đường poll dự phòng.
+- GET /api/logs/facets trả {total, outcomes[], counters{...}} như backend.
+- Item có leg_id + limit_usage (chip "sess used/allow (max)") như daemon.
+
+Shape gốc lấy từ ui/src/screens/screen-logs.ts của nh-router.
 Chạy:  python3 scripts/stub_server.py [port]   (mặc định 18000)
 """
 import json
@@ -28,8 +39,10 @@ def row(**kw):
         model_id="claude-sonnet-4-5",
         src_proto="anthropic",
         protocol="openai",
+        leg_id="A-1",
+        limit_usage=[],
         path_summary="A-1",
-        outcome_category="ok",
+        outcome_category="success",
         status_code=200,
         latency_ms=1234,
         input_tokens=48200,
@@ -54,6 +67,7 @@ ITEMS = [
     row(
         request_id="req-stub-final-error",
         timestamp=NOW - 60,
+        leg_id="B-1",
         path_summary="A-1 -> B-1",
         outcome_category="final_error",
         status_code=502,
@@ -74,6 +88,7 @@ ITEMS = [
         final_error_class="5xx",
         final_error_message="A-1 lỗi 502, đã chuyển B-1",
         latency_ms=8421,
+        warning_count=1,
     ),
     # 3) gate_blocked_all — cổng chặn, không tính lỗi
     row(
@@ -93,8 +108,15 @@ ITEMS = [
         cache_pct=None,
         latency_ms=12,
     ),
-    # 4) ok thường
-    row(request_id="req-stub-ok", timestamp=NOW - 900),
+    # 4) ok thường — kèm limit_usage session như daemon thật (chip sess)
+    row(
+        request_id="req-stub-ok",
+        timestamp=NOW - 900,
+        warning_count=1,
+        limit_usage=[dict(level="provider", target_id="prov-x", target_label="X",
+                          allow=104, max=105, scope="session", used=63,
+                          exceeded=False)],
+    ),
     # 5) client_4xx — lỗi phía client, badge xám
     row(
         request_id="req-stub-client-4xx",
@@ -302,11 +324,79 @@ def turn_children(t):
     return out
 
 
+# Trạng thái stub: ticket SSE đã cấp (dùng 1 lần) + công tắc hỏng SSE.
+TICKETS = set()
+TICKET_SEQ = [0]
+CONTROL = {"sse_fail": False}
+
+
+def filter_items(qs):
+    """Lọc ITEMS theo query — dùng chung cho /api/logs/requests và /facets.
+    Mô hình gần đúng các param daemon v0.7.13 (has_failover ≈ recovered)."""
+    items = list(ITEMS)
+    outcome = qs.get("outcome", [""])[0]
+    if outcome:
+        if outcome == "200":
+            items = [i for i in items if i["status_code"] == 200]
+        elif outcome == "gate_blocked_only":
+            items = [i for i in items if i["outcome_category"] == "gate_blocked_all"]
+        else:
+            items = [i for i in items if i["outcome_category"] == outcome]
+    leg = qs.get("leg_id", [""])[0]
+    if leg:
+        items = [i for i in items if leg in i["path_summary"]]
+    tag = qs.get("tag", [""])[0]
+    if tag:
+        items = [i for i in items if any(t["tag"] == tag for t in i["tags"])]
+    since_ts = qs.get("since_ts", [""])[0]
+    if since_ts:
+        try:
+            items = [i for i in items if i["timestamp"] >= float(since_ts)]
+        except ValueError:
+            pass
+    def flag(name):
+        return qs.get(name, [""])[0] in ("1", "true")
+    if flag("has_failover"):
+        items = [i for i in items if i["outcome_category"] == "recovered"]
+    if flag("has_drift"):
+        items = [i for i in items if (i.get("drift_count") or 0) > 0]
+    if flag("has_warnings"):
+        items = [i for i in items if (i.get("warning_count") or 0) > 0]
+    if flag("has_turn_limit"):
+        items = []
+    if flag("has_rc11_recovery"):
+        items = []
+    if flag("protocol_bridged"):
+        items = [i for i in items if i.get("src_proto") != i.get("protocol")]
+    if flag("exclude_disconnected"):
+        items = [i for i in items if i["status_code"] != 499]
+    return items
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):  # im lặng
         pass
+
+    def _csrf_ok(self):
+        """Mô hình verify_same_origin_csrf của daemon: POST/DELETE cần ít
+        nhất một khai báo same-origin khớp Host."""
+        host = self.headers.get("Host", "")
+        if not host:
+            return False
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc == host:
+            return True
+        if (self.headers.get("Sec-Fetch-Site") or "") == "same-origin":
+            return True
+        referer = self.headers.get("Referer")
+        if referer and urlparse(referer).netloc == host:
+            return True
+        return False
+
+    def _csrf_fail(self):
+        return self._json(dict(detail="Same-origin CSRF failed"), 403)
 
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode("utf-8")
@@ -332,21 +422,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(dict(status="ok", version="0.3.7", routing_version=42,
                                    catalog_revision=7, active_streams=3))
         if path == "/api/logs/requests":
-            items = ITEMS
-            outcome = qs.get("outcome", [""])[0]
-            if outcome:
-                if outcome == "200":
-                    items = [i for i in items if i["status_code"] == 200]
-                elif outcome == "gate_blocked_only":
-                    items = [i for i in items if i["outcome_category"] == "gate_blocked_all"]
-                else:
-                    items = [i for i in items if i["outcome_category"] == outcome]
-            leg = qs.get("leg_id", [""])[0]
-            if leg:
-                items = [i for i in items if leg in i["path_summary"]]
-            tag = qs.get("tag", [""])[0]
-            if tag:
-                items = [i for i in items if any(t["tag"] == tag for t in i["tags"])]
+            items = filter_items(qs)
             page_size = int(qs.get("page_size", ["50"])[0])
             page = int(qs.get("page", ["1"])[0])
             total = len(items)
@@ -354,6 +430,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(dict(total=total,
                                    summary=dict(cache_hit_pct=61.0, total_cost_vnd=412600.0),
                                    items=items[start:start + page_size]))
+        if path == "/api/logs/facets":
+            items = filter_items(qs)
+            outcomes = {}
+            for i in items:
+                outcomes[i["outcome_category"]] = outcomes.get(i["outcome_category"], 0) + 1
+            counters = dict(
+                has_failover=sum(1 for i in items if i["outcome_category"] == "recovered"),
+                has_drift=sum(1 for i in items if (i.get("drift_count") or 0) > 0),
+                has_warnings=sum(1 for i in items if (i.get("warning_count") or 0) > 0),
+                has_turn_limit=0,
+                has_rc11_recovery=0,
+                protocol_bridged=sum(1 for i in items if i.get("src_proto") != i.get("protocol")),
+                disconnected=sum(1 for i in items if i["status_code"] == 499),
+            )
+            return self._json(dict(
+                total=len(items),
+                outcomes=[dict(value=k, count=v) for k, v in
+                          sorted(outcomes.items(), key=lambda kv: -kv[1])],
+                counters=counters,
+                legs=[dict(value="A-1", count=len(items))],
+                tags=[],
+            ))
+        if path == "/__control":
+            return self._json(dict(ok=True, sse_fail=CONTROL["sse_fail"]))
         if path == "/api/logs/turns":
             page_size = int(qs.get("page_size", ["50"])[0])
             page = int(qs.get("page", ["1"])[0])
@@ -406,6 +506,12 @@ class Handler(BaseHTTPRequestHandler):
             detail["trace_id"] = f"trace-{rid}"
             return self._json(detail)
         if path == "/api/events":
+            if CONTROL["sse_fail"]:
+                return self._json(dict(detail="SSE stream disabled (stub control)"), 500)
+            ticket = qs.get("ticket", [""])[0]
+            if ticket not in TICKETS:
+                return self._json(dict(detail="Missing, expired, or used SSE ticket"), 401)
+            TICKETS.discard(ticket)  # dùng 1 lần như daemon thật
             return self._sse()
         return self._json(dict(detail="Not found (stub)"), 404)
 
@@ -439,16 +545,33 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         path = u.path
+        if path == "/__control":
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception:
+                return self._json(dict(detail="Body không hợp lệ (stub)"), 400)
+            if "sse_fail" in body:
+                CONTROL["sse_fail"] = bool(body["sse_fail"])
+            return self._json(dict(ok=True, sse_fail=CONTROL["sse_fail"]))
         if path == "/api/sse/ticket":
             length = int(self.headers.get("Content-Length") or 0)
             if length:
                 self.rfile.read(length)
-            return self._json(dict(ticket="stub-ticket-1"))
+            if not self._csrf_ok():
+                return self._csrf_fail()
+            TICKET_SEQ[0] += 1
+            ticket = f"stub-ticket-{TICKET_SEQ[0]}"
+            TICKETS.add(ticket)
+            return self._json(dict(ticket=ticket))
         if path.startswith("/api/logs/requests/") and path.endswith("/tags"):
             # T-AUTH-3 (mô hình stub): write mang header auth bị từ chối —
             # đúng hành vi backend khi NH_ADMIN_TOKEN chưa đặt.
             if self.headers.get("Authorization") or self.headers.get("x-api-key"):
                 return self._json(dict(detail="Stub: backend từ chối write mang header auth khi NH_ADMIN_TOKEN chưa đặt"), 403)
+            if not self._csrf_ok():
+                return self._csrf_fail()
             parts = path.strip("/").split("/")
             rid = unquote(parts[3])
             item = BY_ID.get(rid)
@@ -475,6 +598,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/logs/requests/") and "/tags/" in path:
             if self.headers.get("Authorization") or self.headers.get("x-api-key"):
                 return self._json(dict(detail="Stub: backend từ chối write mang header auth khi NH_ADMIN_TOKEN chưa đặt"), 403)
+            if not self._csrf_ok():
+                return self._csrf_fail()
             parts = path.strip("/").split("/")
             rid = unquote(parts[3])
             tag = unquote(parts[5])

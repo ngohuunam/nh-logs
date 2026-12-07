@@ -16,8 +16,8 @@ use crate::badge::{self, BadgeVariant, ChainVariant};
 use crate::config::Config;
 use crate::format;
 use crate::models::{
-    HealthResponse, LogDiagnosticsResponse, LogListResponse, LogRequestItem, LogTurnItem,
-    LogTurnListResponse, TurnRequestsResponse,
+    HealthResponse, LogDiagnosticsResponse, LogFacets, LogListResponse, LogRequestItem,
+    LogTurnItem, LogTurnListResponse, TurnRequestsResponse,
 };
 use crate::sse::{ConnState, SseEvent, SseMsg};
 use crate::toast::{ToastAction, ToastGrouper};
@@ -27,6 +27,7 @@ use crate::wire;
 pub enum Msg {
     Health(Result<HealthResponse, String>),
     Logs(Result<LogListResponse, String>),
+    Facets(Result<LogFacets, String>),
     Turns(Result<LogTurnListResponse, String>),
     TurnChildren {
         key: String,
@@ -72,13 +73,27 @@ const ERROR_CLASSES: [&str; 8] = [
     "client_disconnected",
 ];
 
+/// Preset khoảng thời gian — nhãn + thứ tự đúng Web UI (segmented
+/// 1H · 24H · 7N · 30N · 60N · Tất cả; mặc định "1h").
 const SINCE_PRESETS: [(&str, &str, i64); 6] = [
+    ("1H", "1h", 3600),
+    ("24H", "24h", 86_400),
+    ("7N", "7d", 7 * 86_400),
+    ("30N", "30d", 30 * 86_400),
+    ("60N", "60d", 60 * 86_400),
     ("Tất cả", "", 0),
-    ("1 giờ", "1h", 3600),
-    ("24 giờ", "24h", 86_400),
-    ("7 ngày", "7d", 7 * 86_400),
-    ("30 ngày", "30d", 30 * 86_400),
-    ("60 ngày", "60d", 60 * 86_400),
+];
+
+/// Cờ triage miền (đợt v0.1.2): (nhãn, khóa state, khóa counters trong facets).
+/// Param API tương ứng nằm ở api::LogQuery (has_failover=1, ...).
+const TRIAGE_CHIPS: [(&str, &str); 7] = [
+    ("Có Failover", "has_failover"),
+    ("Có Drift", "has_drift"),
+    ("Có Cảnh báo", "has_warnings"),
+    ("Hết lượt", "has_turn_limit"),
+    ("RC11 Cứu", "has_rc11_recovery"),
+    ("Dịch giao thức", "protocol_bridged"),
+    ("Ẩn 499", "exclude_disconnected"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,6 +140,9 @@ pub struct NhLogsApp {
     error_class: String,
     tag_filter: String,
     since_preset: String,
+    // cờ triage (theo thứ tự TRIAGE_CHIPS)
+    triage: [bool; 7],
+    facets: Option<LogFacets>,
     // dữ liệu requests
     page: i64,
     page_size: i64,
@@ -161,6 +179,8 @@ pub struct NhLogsApp {
     new_rows: i64,
     unseen_errors: i64,
     sse_stop: Arc<AtomicBool>,
+    // poll dự phòng khi SSE hỏng (v0.1.2): mốc poll gần nhất
+    last_poll_at: Instant,
     // toast
     grouper: ToastGrouper,
     toasts: Vec<ToastCard>,
@@ -186,6 +206,19 @@ fn now_epoch() -> f64 {
 
 fn turn_key(t: &LogTurnItem) -> String {
     format!("{}\u{1f}{}", t.session_id, t.turn_id)
+}
+
+/// Cắt chuỗi theo đầu (giữ phần đầu quan trọng nhất) với "…" khi quá ngân
+/// sách ký tự — dùng cho ô Đường đi 1 dòng.
+fn head_truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let head: String = s.chars().take(max_chars - 1).collect();
+    format!("{head}…")
 }
 
 /// Mở URL bằng trình duyệt mặc định của OS (không crate ngoài).
@@ -214,7 +247,12 @@ impl NhLogsApp {
         } else {
             ViewMode::Requests
         };
-        let since_preset = cfg.since_preset.clone();
+        // preset lạ (config cũ/hỏng) -> mặc định "1h" như Web UI
+        let since_preset = if SINCE_PRESETS.iter().any(|(_, v, _)| *v == cfg.since_preset) {
+            cfg.since_preset.clone()
+        } else {
+            "1h".to_string()
+        };
         let page_size = cfg.page_size;
         let tray = crate::tray::create("NH Logs — đang kết nối…");
         let mut app = Self {
@@ -229,6 +267,8 @@ impl NhLogsApp {
             error_class: String::new(),
             tag_filter: String::new(),
             since_preset,
+            triage: [false; 7],
+            facets: None,
             page: 1,
             page_size,
             total: 0,
@@ -258,6 +298,7 @@ impl NhLogsApp {
             new_rows: 0,
             unseen_errors: 0,
             sse_stop: Arc::new(AtomicBool::new(false)),
+            last_poll_at: Instant::now(),
             grouper: ToastGrouper::new(),
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -298,6 +339,13 @@ impl NhLogsApp {
             warning_code: String::new(),
             trace_id: String::new(),
             since_ts: self.since_ts(),
+            has_failover: self.triage[0],
+            has_drift: self.triage[1],
+            has_warnings: self.triage[2],
+            has_turn_limit: self.triage[3],
+            has_rc11_recovery: self.triage[4],
+            protocol_bridged: self.triage[5],
+            exclude_disconnected: self.triage[6],
         }
     }
 
@@ -325,6 +373,8 @@ impl NhLogsApp {
                     match mode {
                         ViewMode::Requests => {
                             let _ = tx.send(Msg::Logs(client.log_requests(&query)));
+                            // facets cho số đếm chip — lỗi thì giữ facets cũ
+                            let _ = tx.send(Msg::Facets(client.facets(&query.facets_variant())));
                         }
                         ViewMode::Turns => {
                             let _ = tx.send(Msg::Turns(client.log_turns(&query)));
@@ -373,6 +423,51 @@ impl NhLogsApp {
         self.page = 1;
         self.new_rows = 0;
         self.start_load();
+    }
+
+    /// Nhãn chip outcome kèm số đếm facet (chế độ Requests): "Tất cả (119)".
+    /// Facet outcomes dùng outcome_category thật: success/recovered/
+    /// final_error/gate_blocked_all (probe daemon v0.7.13).
+    fn outcome_chip_label(&self, label: &str, value: &str) -> String {
+        if self.mode != ViewMode::Requests {
+            return label.to_string();
+        }
+        match &self.facets {
+            Some(f) => {
+                let n = match value {
+                    "" => f.total,
+                    "200" => f.outcome_count("success"),
+                    "recovered" => f.outcome_count("recovered"),
+                    "final_error" => f.outcome_count("final_error"),
+                    "gate_blocked_only" => f.outcome_count("gate_blocked_all"),
+                    _ => 0,
+                };
+                format!("{} ({})", label, format::format_number(n))
+            }
+            None => label.to_string(),
+        }
+    }
+
+    /// Nhãn chip triage: kèm "(n)" khi facet counter > 0 (Web UI ẩn số 0).
+    fn triage_chip_label(&self, idx: usize) -> String {
+        let (label, key) = TRIAGE_CHIPS[idx];
+        if let Some(f) = &self.facets {
+            let c = &f.counters;
+            let n = match key {
+                "has_failover" => c.has_failover,
+                "has_drift" => c.has_drift,
+                "has_warnings" => c.has_warnings,
+                "has_turn_limit" => c.has_turn_limit,
+                "has_rc11_recovery" => c.has_rc11_recovery,
+                "protocol_bridged" => c.protocol_bridged,
+                "exclude_disconnected" => c.disconnected,
+                _ => 0,
+            };
+            if n > 0 {
+                return format!("{} ({})", label, format::format_number(n));
+            }
+        }
+        label.to_string()
     }
 
     fn total_pages(&self) -> i64 {
@@ -950,6 +1045,12 @@ impl eframe::App for NhLogsApp {
                     self.loading = false;
                     self.loaded_once = true;
                 }
+                Msg::Facets(Ok(f)) => {
+                    self.facets = Some(f);
+                }
+                Msg::Facets(Err(_)) => {
+                    // facets hỏng không chặn bảng chính — chip tạm mất số đếm
+                }
                 Msg::TurnChildren { key, offset, result } => {
                     if let Some(entry) = self.turn_children.get_mut(&key) {
                         entry.loading = false;
@@ -1043,6 +1144,24 @@ impl eframe::App for NhLogsApp {
                 Msg::Sse(m) => self.handle_sse(m),
             }
         }
+        // Poll dự phòng (v0.1.2): SSE không Connected thì tự tải lại trang 1
+        // mỗi 10s theo đúng luật làm mới LIVE — dữ liệu không bao giờ đứng
+        // yên kể cả khi kênh SSE hỏng hẳn. SSE nối lại là poll tự tắt.
+        {
+            let gate = crate::sse::PollGate {
+                live_on: self.live_on,
+                paused: self.paused,
+                connected: self.conn_state_display() == ConnState::Connected,
+                page: self.page,
+                panel_open: self.panel.is_some(),
+                has_search: !self.q.trim().is_empty(),
+                since_last_poll: self.last_poll_at.elapsed(),
+            };
+            if crate::sse::should_fallback_poll(&gate) && !self.loading {
+                self.last_poll_at = Instant::now();
+                self.start_load();
+            }
+        }
         if self.loading {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else if self.live_on {
@@ -1119,8 +1238,10 @@ impl NhLogsApp {
         self.client_id.clear();
         self.error_class.clear();
         self.tag_filter.clear();
-        self.since_preset.clear();
-        self.cfg.since_preset.clear();
+        self.triage = [false; 7];
+        // Đặt lại về mặc định Web UI: khoảng 1h (DEFAULT_LOGS_FILTER)
+        self.since_preset = "1h".to_string();
+        self.cfg.since_preset = "1h".to_string();
         let _ = crate::config::save(&self.cfg);
         self.apply_filter_change();
     }
@@ -1300,15 +1421,45 @@ impl NhLogsApp {
                     self.apply_filter_change();
                 }
             });
+            // Hàng preset khoảng — segmented như Web UI (1H mặc định)
+            ui.horizontal(|ui| {
+                ui.label("Khoảng:");
+                for (label, value, _) in SINCE_PRESETS {
+                    let selected = self.since_preset == value;
+                    if ui.selectable_label(selected, label).clicked() && !selected {
+                        self.since_preset = value.to_string();
+                        self.cfg.since_preset = self.since_preset.clone();
+                        let _ = crate::config::save(&self.cfg);
+                        self.apply_filter_change();
+                    }
+                }
+            });
             ui.horizontal(|ui| {
                 for (label, value) in OUTCOMES {
                     let selected = self.outcome == value;
-                    if ui.selectable_label(selected, label).clicked() && !selected {
+                    let text = self.outcome_chip_label(label, value);
+                    if ui.selectable_label(selected, text).clicked() && !selected {
                         self.outcome = value.to_string();
                         self.apply_filter_change();
                     }
                 }
             });
+            // Hàng cờ triage (chỉ chế độ Requests — như Web UI)
+            if self.mode == ViewMode::Requests {
+                ui.horizontal_wrapped(|ui| {
+                    let mut toggled: Option<usize> = None;
+                    for idx in 0..TRIAGE_CHIPS.len() {
+                        let text = self.triage_chip_label(idx);
+                        if ui.selectable_label(self.triage[idx], text).clicked() {
+                            toggled = Some(idx);
+                        }
+                    }
+                    if let Some(idx) = toggled {
+                        self.triage[idx] = !self.triage[idx];
+                        self.apply_filter_change();
+                    }
+                });
+            }
             ui.collapsing("Bộ lọc nâng cao", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Leg ID:");
@@ -1334,24 +1485,6 @@ impl NhLogsApp {
                             for v in ["", "TEXT_TOOL", "VISION", "IMAGE", "VIDEO"] {
                                 let l = if v.is_empty() { "— Tất cả —" } else { v };
                                 if ui.selectable_value(&mut self.request_type, v.to_string(), l).changed() {
-                                    self.apply_filter_change();
-                                }
-                            }
-                        });
-                    ui.label("Khoảng:");
-                    egui::ComboBox::from_id_salt("since_preset")
-                        .selected_text(
-                            SINCE_PRESETS
-                                .iter()
-                                .find(|(_, v, _)| *v == self.since_preset)
-                                .map(|(l, _, _)| *l)
-                                .unwrap_or("Tất cả"),
-                        )
-                        .show_ui(ui, |ui| {
-                            for (l, v, _) in SINCE_PRESETS {
-                                if ui.selectable_value(&mut self.since_preset, v.to_string(), l).changed() {
-                                    self.cfg.since_preset = self.since_preset.clone();
-                                    let _ = crate::config::save(&self.cfg);
                                     self.apply_filter_change();
                                 }
                             }
@@ -1411,7 +1544,8 @@ impl NhLogsApp {
             // dòng tóm tắt (§5)
             match self.mode {
                 ViewMode::Requests => {
-                    let cache_txt = format::format_pct(self.summary.get("cache_hit_pct").copied(), 0);
+                    // Web UI: formatPct mặc định 1 chữ số thập phân ("33,0%")
+                    let cache_txt = format::format_pct(self.summary.get("cache_hit_pct").copied(), 1);
                     let cost_txt = self
                         .summary
                         .get("total_cost_vnd")
@@ -1425,7 +1559,7 @@ impl NhLogsApp {
                     ));
                 }
                 ViewMode::Turns => {
-                    let cache_txt = format::format_pct(self.turns_summary.get("avg_cache_pct").copied(), 0);
+                    let cache_txt = format::format_pct(self.turns_summary.get("avg_cache_pct").copied(), 1);
                     let cost_txt = self
                         .turns_summary
                         .get("avg_cost_per_turn_vnd")
@@ -1512,20 +1646,34 @@ impl NhLogsApp {
 
 impl NhLogsApp {
     fn render_table(&mut self, ui: &mut egui::Ui) {
-        // độ rộng cột theo §5.1
-        let widths = [76.0, 96.0, 112.0, 132.0, 76.0, 300.0, 216.0, 72.0, 84.0, 130.0];
+        // Bố cục compact 1 dòng như Web UI (đợt v0.1.2): hàng 38px, thời
+        // gian 1 dòng, cột Đường đi co giãn lấp đầy bề ngang cửa sổ, 3 cột
+        // số (Tokens / Độ trễ / Chi phí) căn phải. Cột cố định giữ gọn để
+        // cửa sổ hẹp không bị dồn cục, cửa sổ rộng không thừa khoảng trống.
+        let avail = ui.available_width();
+        // [thời gian, loại, client, model, giao thức, tokens, độ trễ, chi phí, tags]
+        let fixed = [124.0f32, 94.0, 106.0, 130.0, 62.0, 262.0, 62.0, 58.0, 84.0];
+        let fixed_sum: f32 = fixed.iter().sum();
+        let path_w = (avail - fixed_sum).max(190.0);
+        let widths = [
+            fixed[0], fixed[1], fixed[2], fixed[3], fixed[4], path_w, fixed[5], fixed[6], fixed[7],
+            fixed[8],
+        ];
         let headers = ["Thời gian", "Loại", "Client", "Model", "Giao thức", "Đường đi / Nguồn lỗi", "Tokens / Cache", "Độ trễ", "Chi phí", "Tags"];
+        const ROW_H: f32 = 38.0;
         let mut clicked: Option<usize> = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, h) in headers.iter().enumerate() {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(widths[i], 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(RichText::new(*h).strong().size(11.0));
-                        },
-                    );
+                    let right = matches!(i, 6 | 7 | 8);
+                    let layout = if right {
+                        egui::Layout::right_to_left(egui::Align::Center)
+                    } else {
+                        egui::Layout::left_to_right(egui::Align::Center)
+                    };
+                    ui.allocate_ui_with_layout(egui::vec2(widths[i], 22.0), layout, |ui| {
+                        ui.label(RichText::new(*h).strong().size(11.0));
+                    });
                 }
             });
             ui.separator();
@@ -1542,29 +1690,28 @@ impl NhLogsApp {
                 };
                 let row = egui::Frame::none().fill(fill).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        // 1. Thời gian 2 dòng
-                        ui.allocate_ui_with_layout(egui::vec2(widths[0], 48.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                            let (t, d) = format::format_time_parts(item.timestamp);
-                            ui.label(RichText::new(t).size(12.0));
-                            ui.label(RichText::new(d).size(11.0).color(ui.visuals().weak_text_color()));
+                        // 1. Thời gian — 1 dòng "07-12 20:37:01" như Web UI
+                        ui.allocate_ui_with_layout(egui::vec2(widths[0], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format::format_time_line(item.timestamp)).monospace().size(11.5));
                         });
                         // 2. Loại
-                        ui.allocate_ui_with_layout(egui::vec2(widths[1], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(widths[1], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             chain_badge(ui, &item.request_type);
                         });
                         // 3. Client
-                        ui.allocate_ui_with_layout(egui::vec2(widths[2], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(widths[2], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let full: &str = if item.client_label.is_empty() { &item.client_id } else { &item.client_label };
                             let short = format::truncate_middle(full, 16, 7, 5);
                             badge_ui(ui, &short, BadgeVariant::Info, full);
                         });
                         // 4. Model
-                        ui.allocate_ui_with_layout(egui::vec2(widths[3], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(widths[3], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let m: &str = if item.model_id.is_empty() { "—" } else { &item.model_id };
-                            ui.label(RichText::new(m).monospace().size(11.0)).on_hover_text(item.model_id.as_str());
+                            ui.add(egui::Label::new(RichText::new(m).monospace().size(11.0)).truncate())
+                                .on_hover_text(item.model_id.as_str());
                         });
                         // 5. Giao thức
-                        ui.allocate_ui_with_layout(egui::vec2(widths[4], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(widths[4], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             match proto_badge_label(item) {
                                 Some(l) => {
                                     let bridged = l.contains('→') && !l.ends_with("→—");
@@ -1575,29 +1722,40 @@ impl NhLogsApp {
                                 }
                             }
                         });
-                        // 6. Đường đi / Nguồn lỗi
-                        ui.allocate_ui_with_layout(egui::vec2(widths[5], 48.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        // 6. Đường đi / Nguồn lỗi — 1 dòng: hops + chip sess +
+                        // badge lỗi + badge drift (như Web UI)
+                        ui.allocate_ui_with_layout(egui::vec2(widths[5], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             let hops = badge::parse_hops(&item.path_summary, is_final_error);
-                            let mut text = RichText::new(badge::path_display(&hops)).size(12.0);
+                            let mut path_text = badge::path_display(&hops);
+                            if let Some(chip) = crate::models::session_limit_chip(item) {
+                                path_text.push_str("  ·  ");
+                                path_text.push_str(&chip);
+                            }
+                            let err_badge = badge::error_stage_badge(&item.outcome_category, item.status_code, item.final_error_class.as_deref(), &item.final_error_message);
+                            // chừa chỗ cho badge lỗi/drift ở cuối ô
+                            let reserve = if err_badge.is_some() { 150.0 } else { 8.0 }
+                                + if item.drift_count.unwrap_or(0) > 0 { 92.0 } else { 0.0 };
+                            let budget = ((widths[5] - reserve) / 6.4) as usize;
+                            let shown = head_truncate(&path_text, budget.max(8));
+                            let mut text = RichText::new(shown).size(12.0);
                             if is_final_error {
                                 text = text.color(if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xB9, 0x1C, 0x1C) });
                             }
-                            ui.label(text).on_hover_text(item.path_summary.as_str());
-                            ui.horizontal(|ui| {
-                                if let Some(b) = badge::error_stage_badge(&item.outcome_category, item.status_code, item.final_error_class.as_deref(), &item.final_error_message) {
-                                    badge_ui(ui, &b.label, b.variant, &b.title);
-                                }
-                                if item.drift_count.unwrap_or(0) > 0 {
-                                    badge_ui(ui, &format!("⚠ Wire ({})", item.drift_count.unwrap_or(0)), BadgeVariant::Warning, "");
-                                }
+                            ui.label(text).on_hover_text(if item.final_error_message.is_empty() {
+                                item.path_summary.clone()
+                            } else {
+                                format!("{}\n{}", item.path_summary, item.final_error_message)
                             });
-                            if is_final_error && !item.final_error_message.is_empty() {
-                                ui.label(RichText::new(format::truncate_middle(&item.final_error_message, 60, 40, 18)).size(11.0).color(ui.visuals().weak_text_color()))
-                                    .on_hover_text(item.final_error_message.as_str());
+                            if let Some(b) = &err_badge {
+                                badge_ui(ui, &b.label, b.variant, &b.title);
+                            }
+                            if item.drift_count.unwrap_or(0) > 0 {
+                                badge_ui(ui, &format!("⚠ Wire ({})", item.drift_count.unwrap_or(0)), BadgeVariant::Warning, "");
                             }
                         });
-                        // 7. Tokens / Cache
-                        ui.allocate_ui_with_layout(egui::vec2(widths[6], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        // 7. Tokens / Cache — căn phải
+                        ui.allocate_ui_with_layout(egui::vec2(widths[6], ROW_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let title = format!(
                                 "Input: {} · Output: {} · Cache: {}",
                                 format::format_number(item.input_tokens),
@@ -1606,16 +1764,16 @@ impl NhLogsApp {
                             );
                             ui.label(RichText::new(format::token_breakdown_text(item)).size(11.0)).on_hover_text(title);
                         });
-                        // 8. Độ trễ
-                        ui.allocate_ui_with_layout(egui::vec2(widths[7], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.label(format!("{} ms", format::format_number(item.latency_ms.round() as i64)));
+                        // 8. Độ trễ — căn phải, humanize như Web UI
+                        ui.allocate_ui_with_layout(egui::vec2(widths[7], ROW_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(format::format_duration_ms(item.latency_ms));
                         });
-                        // 9. Chi phí
-                        ui.allocate_ui_with_layout(egui::vec2(widths[8], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        // 9. Chi phí — căn phải
+                        ui.allocate_ui_with_layout(egui::vec2(widths[8], ROW_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(format::format_vnd(item.cost_vnd));
                         });
                         // 10. Tags
-                        ui.allocate_ui_with_layout(egui::vec2(widths[9], 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(widths[9], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             for t in &item.tags {
                                 badge_ui(ui, &t.tag, BadgeVariant::Neutral, "");
                             }
@@ -1664,11 +1822,7 @@ impl NhLogsApp {
                         if ui.small_button(if expanded { "Thu gọn" } else { "Mở rộng" }).clicked() {
                             toggle = Some(turn.clone());
                         }
-                        let (t, d) = format::format_time_parts(turn.started_at);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(t).size(12.0));
-                            ui.label(RichText::new(d).size(11.0).color(ui.visuals().weak_text_color()));
-                        });
+                        ui.label(RichText::new(format::format_time_line(turn.started_at)).monospace().size(11.5));
                         let full: &str = if turn.client_label.is_empty() { &turn.client_id } else { &turn.client_label };
                         badge_ui(ui, &format::truncate_middle(full, 16, 7, 5), BadgeVariant::Info, full);
                         ui.vertical(|ui| {
@@ -1692,7 +1846,7 @@ impl NhLogsApp {
                         )).size(11.0));
                         ui.label(format::format_vnd(turn.cost_vnd));
                         if let Some(lat) = turn.latency_ms {
-                            ui.label(format!("{} ms", format::format_number(lat.round() as i64)));
+                            ui.label(format::format_duration_ms(lat));
                         }
                         if let Some(b) = badge::turn_error_stage_badge(turn) {
                             badge_ui(ui, &b.label, b.variant, &b.title);
@@ -1872,8 +2026,8 @@ impl NhLogsApp {
                                 ui.end_row();
                                 ui.label("Độ trễ · Chi phí");
                                 ui.label(format!(
-                                    "{} ms · {}",
-                                    format::format_number(item.latency_ms.round() as i64),
+                                    "{} · {}",
+                                    format::format_duration_ms(item.latency_ms),
                                     format::format_vnd(item.cost_vnd)
                                 ));
                                 ui.label("");
@@ -1939,12 +2093,12 @@ impl NhLogsApp {
                                             a.model_id.clone().unwrap_or_else(|| "—".into())
                                         )).size(12.0).strong());
                                         ui.label(RichText::new(format!(
-                                            "{}→{} · key {} · {} · {} ms{}",
+                                            "{}→{} · key {} · {} · {}{}",
                                             if src.is_empty() { "—".to_string() } else { src.clone() },
                                             short_proto(a.dst_proto.as_deref()),
                                             a.key_masked.clone().unwrap_or_else(|| "—".into()),
                                             result_txt,
-                                            a.latency_ms.map(|v| format::format_number(v.round() as i64)).unwrap_or_else(|| "—".into()),
+                                            a.latency_ms.map(format::format_duration_ms).unwrap_or_else(|| "—".into()),
                                             a.script_action.as_ref().map(|s| format!(" · {s}")).unwrap_or_default()
                                         )).size(11.0).color(ui.visuals().weak_text_color()));
                                         if let Some(gr) = &a.gate_reason {

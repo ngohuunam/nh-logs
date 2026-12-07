@@ -163,6 +163,39 @@ pub fn format_time_parts(ts: f64) -> (String, String) {
     }
 }
 
+/// Thời gian 1 dòng kiểu Web UI hiện tại (daemon v0.7.x): "07-12 20:37:01"
+/// (DD-MM HH:MM:SS). ts = 0 -> "—".
+pub fn format_time_line(ts: f64) -> String {
+    match to_epoch_seconds(ts) {
+        None => "—".to_string(),
+        Some(ep) => {
+            let (_y, mo, d, h, mi, s) = civil_from_epoch(ep);
+            format!("{d:02}-{mo:02} {h:02}:{mi:02}:{s:02}")
+        }
+    }
+}
+
+/// Độ trễ humanize kiểu Web UI hiện tại (đối chiếu cặp số thật từ ảnh chụp
+/// daemon v0.7.13 ngày 2026-12-07 — cùng 1 request, app cũ in ms thô, Web in):
+/// 29.974 -> "30s", 34.464 -> "34,5s", 10.967 -> "11s", 44.675 -> "44,7s",
+/// 129.575 -> "2,2m", ~61 -> "1m". Quy tắc suy ra: đổi sang đơn vị lớn nhất
+/// phù hợp (ms -> s -> m -> h), làm tròn 1 chữ số thập phân, bỏ ",0" khi tròn.
+/// Dưới 1 giây giữ nguyên ms ("850 ms"). Không hợp lệ/âm -> "—".
+pub fn format_duration_ms(ms: f64) -> String {
+    if !ms.is_finite() || ms < 0.0 {
+        return "—".to_string();
+    }
+    if ms < 1000.0 {
+        format!("{} ms", format_number(ms.round() as i64))
+    } else if ms < 60_000.0 {
+        format!("{}s", fmt_decimal_1(ms / 1000.0))
+    } else if ms < 3_600_000.0 {
+        format!("{}m", fmt_decimal_1(ms / 60_000.0))
+    } else {
+        format!("{}h", fmt_decimal_1(ms / 3_600_000.0))
+    }
+}
+
 /// truncateMiddle của format-vi.ts: quá max_len ký tự -> giữ head + "…" + tail.
 pub fn truncate_middle(text: &str, max_len: usize, head: usize, tail: usize) -> String {
     let s = text.trim();
@@ -236,6 +269,40 @@ mod tests {
         assert_eq!((t2.as_str(), d2.as_str()), ("07:00:00", "01/01/2025"));
         // 0 -> gạch
         assert_eq!(format_time_parts(0.0), ("—".into(), "—".into()));
+    }
+
+    #[test]
+    fn time_line_one_line() {
+        // 2025-01-01T00:00:00Z -> giờ VN 07:00:00 ngày 01-01
+        assert_eq!(format_time_line(1_735_689_600.0), "01-01 07:00:00");
+        assert_eq!(format_time_line(0.0), "—");
+    }
+
+    #[test]
+    fn duration_humanized_web_pairs() {
+        // Cặp số thật đối chiếu Web UI daemon v0.7.13 (ảnh chụp 2026-12-07).
+        assert_eq!(format_duration_ms(29_974.0), "30s");
+        assert_eq!(format_duration_ms(34_464.0), "34,5s");
+        assert_eq!(format_duration_ms(25_159.0), "25,2s");
+        assert_eq!(format_duration_ms(10_967.0), "11s");
+        assert_eq!(format_duration_ms(22_021.0), "22s");
+        assert_eq!(format_duration_ms(44_675.0), "44,7s");
+        assert_eq!(format_duration_ms(34_059.0), "34,1s");
+        assert_eq!(format_duration_ms(18_464.0), "18,5s");
+        assert_eq!(format_duration_ms(24_359.0), "24,4s");
+        assert_eq!(format_duration_ms(25_655.0), "25,7s");
+        assert_eq!(format_duration_ms(129_575.0), "2,2m");
+        assert_eq!(format_duration_ms(102_000.0), "1,7m");
+        assert_eq!(format_duration_ms(61_000.0), "1m");
+        // dưới 1 giây giữ ms; biên đơn vị; giờ; giá trị hỏng
+        assert_eq!(format_duration_ms(850.0), "850 ms");
+        assert_eq!(format_duration_ms(999.0), "999 ms");
+        assert_eq!(format_duration_ms(1000.0), "1s");
+        assert_eq!(format_duration_ms(59_970.0), "60s");
+        assert_eq!(format_duration_ms(3_690_000.0), "1h");
+        assert_eq!(format_duration_ms(5_400_000.0), "1,5h");
+        assert_eq!(format_duration_ms(-1.0), "—");
+        assert_eq!(format_duration_ms(f64::NAN), "—");
     }
 
     #[test]

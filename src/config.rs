@@ -28,8 +28,13 @@ pub struct Config {
     #[serde(default = "default_view_mode")]
     pub view_mode: String,
     /// Preset khoảng gần nhất: "" | "1h" | "24h" | "7d" | "30d" | "60d".
-    #[serde(default)]
+    /// Mặc định "1h" như Web UI (DEFAULT_LOGS_FILTER.since = "1h" từ v0.5.11).
+    #[serde(default = "default_since_preset")]
     pub since_preset: String,
+}
+
+fn default_since_preset() -> String {
+    "1h".to_string()
 }
 
 fn default_true() -> bool {
@@ -59,7 +64,7 @@ impl Default for Config {
             toast_on_final_error: true,
             start_in_tray: false,
             view_mode: default_view_mode(),
-            since_preset: String::new(),
+            since_preset: default_since_preset(),
         }
     }
 }
