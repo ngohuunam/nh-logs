@@ -382,3 +382,7 @@ trúc", không vá triệu chứng.
   daemon, các kiểu rớt mạng thật) vẫn cần lần chạy thật tiếp theo.
 - Commit local, **chưa push/tag/bump version** (Cargo.toml giữ 0.1.2) —
   chờ lệnh phát hành v0.1.3.
+
+### 14.5 Phát hành v0.1.3 (2026-12-08)
+
+- **Đã phát hành:** toàn bộ đợt sửa §14 ra mắt ở bản **v0.1.3** — https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.3 (asset `nh-logs-v0.1.3-windows-x64.exe` do CI windows-latest build từ tag `v0.1.3`).
