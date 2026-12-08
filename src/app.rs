@@ -188,6 +188,12 @@ pub struct NhLogsApp {
     // native
     tray: Option<TrayHandle>,
     tray_tooltip_cache: String,
+    // kênh action từ thread pump sự kiện tray (v0.1.3 — xem tray.rs)
+    tray_rx: Option<Receiver<TrayAction>>,
+    // đang thoát thật: close_requested không còn bị chặn xuống tray nữa
+    quitting: bool,
+    // lỗi mở Web UI gần nhất (hiện ở topbar, không nuốt im lặng)
+    browser_note: Option<String>,
     show_settings: bool,
     theme_applied: bool,
     started_hidden: bool,
@@ -222,20 +228,37 @@ fn head_truncate(s: &str, max_chars: usize) -> String {
 }
 
 /// Mở URL bằng trình duyệt mặc định của OS (không crate ngoài).
-fn open_browser(url: &str) {
+/// Trả Result để UI hiện lỗi — TUYỆT ĐỐI không nuốt lỗi im lặng.
+///
+/// Windows: bản cũ dùng `cmd /C start` — cmd là tiến trình console, spawn
+/// từ app GUI-subsystem (không console) hỏng im lặng, chủ dự án bấm "Mở
+/// Web UI" không thấy gì (v0.1.2). Nay dùng `rundll32 url.dll,
+/// FileProtocolHandler <url>` — đường mở URL chuẩn không cần console.
+fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        std::process::Command::new("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Không mở được trình duyệt (rundll32): {e}"))
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Không mở được trình duyệt (open): {e}"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Không mở được trình duyệt (xdg-open): {e}"))
     }
 }
 
@@ -304,6 +327,9 @@ impl NhLogsApp {
             next_toast_id: 1,
             tray,
             tray_tooltip_cache: String::new(),
+            tray_rx: None,
+            quitting: false,
+            browser_note: None,
             show_settings: false,
             theme_applied: false,
             started_hidden: false,
@@ -311,6 +337,15 @@ impl NhLogsApp {
             rx,
             ctx_handle: Arc::new(Mutex::new(None)),
         };
+        // Tray có thật mới dựng kênh action + thread pump sự kiện riêng —
+        // pump sống độc lập với egui update() nên cửa sổ ẩn vẫn nhận được
+        // menu/click tray (v0.1.3; bản cũ poll trong update() nên tray chết
+        // ngay khi cửa sổ ẩn). Không tray → đóng cửa sổ là thoát bình thường.
+        if let Some(handle) = &app.tray {
+            let (atx, arx) = std::sync::mpsc::channel::<TrayAction>();
+            handle.spawn_event_pump(atx, app.ctx_handle.clone());
+            app.tray_rx = Some(arx);
+        }
         app.start_load();
         app.load_tags_list();
         app.start_sse();
@@ -519,6 +554,12 @@ impl NhLogsApp {
         match msg {
             SseMsg::State(s) => {
                 self.sse_state = s;
+            }
+            SseMsg::Activity => {
+                // Byte mới từ stream (kể cả keepalive) = stream còn sống:
+                // làm mới mốc liveness và xoá trạng thái Mất kết nối.
+                self.last_event_at = Some(Instant::now());
+                self.sse_state = ConnState::Connected;
             }
             SseMsg::Event(ev) => {
                 self.last_event_at = Some(Instant::now());
@@ -965,46 +1006,28 @@ impl eframe::App for NhLogsApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
-        // đóng cửa sổ = thu xuống tray khi có tray (SPEC §5); thoát qua menu tray
-        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
+        // Đóng cửa sổ = thu xuống tray CHỈ khi tray dựng thành công và
+        // không phải đang thoát thật (SPEC §5). Tray hỏng/không có → đóng
+        // là thoát như bình thường, không bao giờ nhốt người dùng.
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        // hành động từ tray
-        if let Some(tray) = &mut self.tray {
-            if let Some(action) = tray.poll_action() {
-                match action {
-                    TrayAction::Show => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                    TrayAction::OnlyErrors => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        if self.outcome != "final_error" {
-                            self.outcome = "final_error".to_string();
-                            self.apply_filter_change();
-                        }
-                    }
-                    TrayAction::TogglePause => {
-                        self.paused = !self.paused;
-                        if !self.paused {
-                            self.new_rows = 0;
-                            self.page = 1;
-                            self.start_load();
-                        }
-                    }
-                    TrayAction::OpenWebUi => open_browser(&self.cfg.base_url.clone()),
-                    TrayAction::Quit => {
-                        self.stop_sse();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        // có tray thì close_requested bị CancelClose ở trên —
-                        // thoát thật bằng cách gỡ điều kiện: dùng process exit
-                        // sau khi đã dừng SSE (đúng nghĩa "Thoát" của menu).
-                        std::process::exit(0);
-                    }
+        // Hành động từ tray: pump thread (tray.rs) đã gửi qua mpsc + đánh
+        // thức bằng request_repaint — ở đây chỉ rút ra xử lý. Rút CẠN mọi
+        // action đang chờ mỗi frame.
+        let tray_actions: Vec<TrayAction> = match &self.tray_rx {
+            Some(rx) => {
+                let mut v = Vec::new();
+                while let Ok(a) = rx.try_recv() {
+                    v.push(a);
                 }
+                v
             }
+            None => Vec::new(),
+        };
+        for action in tray_actions {
+            self.handle_tray_action(ctx, action);
         }
 
         // nhận kết quả từ thread nền
@@ -1229,6 +1252,55 @@ impl eframe::App for NhLogsApp {
 }
 
 impl NhLogsApp {
+    /// Xử lý 1 action từ tray (đi qua pump thread + mpsc, xem tray.rs).
+    fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
+        match action {
+            TrayAction::Show => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            TrayAction::OnlyErrors => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if self.outcome != "final_error" {
+                    self.outcome = "final_error".to_string();
+                    self.apply_filter_change();
+                }
+            }
+            TrayAction::TogglePause => {
+                self.paused = !self.paused;
+                if !self.paused {
+                    self.new_rows = 0;
+                    self.page = 1;
+                    self.start_load();
+                }
+            }
+            TrayAction::OpenWebUi => self.open_web_ui(),
+            TrayAction::Quit => self.quit_app(ctx),
+        }
+    }
+
+    /// Thoát THẬT — dùng chung cho menu tray và nút "Thoát" trong Cấu
+    /// hình: đánh dấu quitting (để close_requested không bị chặn xuống
+    /// tray), dừng SSE, đóng viewport, và process::exit(0) là đường ra
+    /// bảo đảm cuối cùng kể cả khi vòng lặp eframe đã ngủ.
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        self.stop_sse();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        std::process::exit(0);
+    }
+
+    /// Mở Web UI (base_url) bằng trình duyệt mặc định — dùng chung cho nút
+    /// topbar và menu tray. Lỗi được hiện ở topbar (browser_note), không
+    /// nuốt im lặng như bản cũ.
+    fn open_web_ui(&mut self) {
+        match open_browser(&self.cfg.base_url.clone()) {
+            Ok(()) => self.browser_note = None,
+            Err(e) => self.browser_note = Some(e),
+        }
+    }
+
     fn reset_filters(&mut self) {
         self.q.clear();
         self.outcome.clear();
@@ -1374,7 +1446,10 @@ impl NhLogsApp {
                 }
                 ui.separator();
                 if ui.button("Mở Web UI").clicked() {
-                    open_browser(&self.cfg.base_url.clone());
+                    self.open_web_ui();
+                }
+                if let Some(note) = &self.browser_note {
+                    ui.colored_label(Color32::from_rgb(0xDC, 0x26, 0x26), note.as_str());
                 }
                 if ui.button("Tải lại").clicked() {
                     self.start_load();
@@ -2291,7 +2366,7 @@ impl NhLogsApp {
             ctx.copy_text(text);
         }
         if open_webui {
-            open_browser(&self.cfg.base_url.clone());
+            self.open_web_ui();
         }
         if let Some(leg) = filter_leg {
             self.leg_id = leg;
@@ -2426,6 +2501,12 @@ impl NhLogsApp {
                     }
                     if ui.button("Đóng").clicked() {
                         self.show_settings = false;
+                    }
+                    ui.separator();
+                    // Đường thoát độc lập với tray (kể cả khi tray hỏng):
+                    // cùng quit path với menu "Thoát" của tray.
+                    if ui.button("Thoát").clicked() {
+                        self.quit_app(ctx);
                     }
                 });
             });

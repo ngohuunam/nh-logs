@@ -9,6 +9,15 @@
 //!
 //! Menu: Mở NH Logs · Chỉ lỗi · Tạm dừng/Tiếp tục LIVE · Mở Web UI · Thoát.
 //! Tooltip: `NH Logs — ● LIVE · n lỗi chưa xem` (app cập nhật qua set_status).
+//!
+//! KIẾN TRÚC SỰ KIỆN (sửa v0.1.3): bản cũ đọc sự kiện tray bằng try_recv
+//! NGAY TRONG egui update() — khi cửa sổ ẩn xuống tray, update() ngừng
+//! chạy (không còn frame nào được vẽ) nên sự kiện menu/click không bao
+//! giờ được đọc: tray chết hoàn toàn, không mở lại/không thoát được.
+//! Nay có một thread nghe riêng (spawn_event_pump) CHẶN trên receiver của
+//! tray-icon, dịch sự kiện thành TrayAction, gửi qua mpsc cho app và đánh
+//! thức egui bằng Context::request_repaint (Context là Send+Sync, gọi
+//! được kể cả khi cửa sổ đang ẩn) — update() chỉ việc rút action ra xử lý.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -22,8 +31,15 @@ pub enum TrayAction {
 #[cfg(windows)]
 mod imp {
     use super::TrayAction;
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+    /// Slot Context egui dùng chung với app (app điền ở frame đầu) — pump
+    /// gọi request_repaint qua đây để update() chạy dù cửa sổ đang ẩn.
+    pub type CtxHandle = Arc<Mutex<Option<eframe::egui::Context>>>;
 
     pub struct TrayHandle {
         _tray: TrayIcon,
@@ -106,25 +122,57 @@ mod imp {
             let _ = self._tray.set_tooltip(Some(text));
         }
 
-        /// Đọc sự kiện menu/click icon đang chờ (không chặn).
-        pub fn poll_action(&mut self) -> Option<TrayAction> {
-            if let Ok(ev) = MenuEvent::receiver().try_recv() {
-                let id = ev.id().0.as_str();
-                return match id {
-                    _ if id == self.id_show => Some(TrayAction::Show),
-                    _ if id == self.id_errors => Some(TrayAction::OnlyErrors),
-                    _ if id == self.id_pause => Some(TrayAction::TogglePause),
-                    _ if id == self.id_webui => Some(TrayAction::OpenWebUi),
-                    _ if id == self.id_quit => Some(TrayAction::Quit),
-                    _ => None,
-                };
-            }
-            if let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::DoubleClick { .. } = ev {
-                    return Some(TrayAction::Show);
+        /// Thread nghe sự kiện tray ĐỘC LẬP với egui update(): chặn trên
+        /// MenuEvent::receiver() (recv_timeout để còn liếc TrayIconEvent),
+        /// dịch thành TrayAction → mpsc → request_repaint đánh thức app.
+        /// Chạy tới khi app đóng kênh (tiến trình sắp thoát). Double-click
+        /// icon = Show.
+        pub fn spawn_event_pump(&self, tx: Sender<TrayAction>, ctx_handle: CtxHandle) {
+            let ids = (
+                self.id_show.clone(),
+                self.id_errors.clone(),
+                self.id_pause.clone(),
+                self.id_webui.clone(),
+                self.id_quit.clone(),
+            );
+            std::thread::spawn(move || loop {
+                let mut acted = false;
+                match MenuEvent::receiver().recv_timeout(Duration::from_millis(200)) {
+                    Ok(ev) => {
+                        let id = ev.id().0.as_str();
+                        let action = match id {
+                            _ if id == ids.0 => Some(TrayAction::Show),
+                            _ if id == ids.1 => Some(TrayAction::OnlyErrors),
+                            _ if id == ids.2 => Some(TrayAction::TogglePause),
+                            _ if id == ids.3 => Some(TrayAction::OpenWebUi),
+                            _ if id == ids.4 => Some(TrayAction::Quit),
+                            _ => None,
+                        };
+                        if let Some(a) = action {
+                            acted = true;
+                            if tx.send(a).is_err() {
+                                return; // app đã đi — pump tự kết thúc
+                            }
+                        }
+                    }
+                    Err(_) => {} // timeout / disconnected: quay lại vòng lặp
                 }
-            }
-            None
+                while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                    if let TrayIconEvent::DoubleClick { .. } = ev {
+                        acted = true;
+                        if tx.send(TrayAction::Show).is_err() {
+                            return;
+                        }
+                    }
+                }
+                if acted {
+                    if let Ok(slot) = ctx_handle.lock() {
+                        if let Some(ctx) = slot.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
         }
     }
 }
@@ -132,6 +180,10 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::TrayAction;
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+
+    pub type CtxHandle = Arc<Mutex<Option<eframe::egui::Context>>>;
 
     pub struct TrayHandle;
 
@@ -141,9 +193,9 @@ mod imp {
 
     impl TrayHandle {
         pub fn set_tooltip(&mut self, _text: &str) {}
-        pub fn poll_action(&mut self) -> Option<TrayAction> {
-            None
-        }
+        /// Không có tray ngoài Windows → không có pump (app cũng chỉ gọi
+        /// hàm này khi create() trả Some).
+        pub fn spawn_event_pump(&self, _tx: Sender<TrayAction>, _ctx_handle: CtxHandle) {}
     }
 }
 

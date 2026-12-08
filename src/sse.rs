@@ -1,16 +1,32 @@
 //! SSE client (SPEC §3.4) — sao đúng hành vi `client.ts` của Web UI:
 //! xin ticket mới cho MỖI lần nối, backoff `min(10s, 1s × 2^min(n−1, 3))`,
-//! quá 15 giây không có sự kiện/kết nối → trạng thái Mất kết nối.
+//! quá 15 giây không có BYTE nào từ stream → trạng thái Mất kết nối.
 //!
-//! Chạy trên 1 thread nền riêng, đọc stream bằng reqwest blocking (client
-//! KHÔNG đặt timeout toàn cục — SPEC §13.4). Sự kiện được đẩy về UI qua mpsc;
-//! thread tự request_repaint khi có sự kiện, UI không polling.
+//! Chạy trên thread nền riêng. Mỗi lần nối có thêm 1 thread đọc dòng
+//! (line-reader) vì reqwest blocking không có read_timeout: vòng chính
+//! chỉ chờ dòng qua mpsc với recv_timeout, nên stream im lặng/half-open
+//! bị watchdog STREAM_SILENCE_LIMIT (20s) tuyên chết và reconnect bằng
+//! ticket mới — read_line chặn vô hạn từng là nguyên nhân SSE v0.1.2
+//! chết hẳn không tự hồi. Sự kiện được đẩy về UI qua mpsc; thread tự
+//! request_repaint khi có sự kiện, UI không polling.
+//!
+//! Liveness tính theo BYTE (mọi dữ liệu nhận được — kể cả dòng comment
+//! `: keepalive` và dòng trống — đều là bằng chứng stream còn sống), không
+//! tính theo event đã parse: stream khỏe nhưng yên tĩnh (chỉ keepalive)
+//! không bị tuyên oan là Mất kết nối. Byte activity được báo về UI qua
+//! `SseMsg::Activity` (gộp tối đa 1 lần/giây).
 
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Watchdog im lặng của stream: quá 20s không nhận được DÒNG nào (kể cả
+/// keepalive) → coi stream đã chết (half-open/daemon treo), bỏ lần nối này
+/// và reconnect bằng ticket mới. Lớn hơn cửa sổ Lost 15s của UI một chút
+/// để UI kịp hiện "Mất kết nối" trước khi lần nối mới bắt đầu.
+pub const STREAM_SILENCE_LIMIT: Duration = Duration::from_secs(20);
 
 use crate::api::ApiClient;
 use crate::models::RequestLoggedEvent;
@@ -112,6 +128,9 @@ pub fn decode_event(block: &RawSseBlock) -> Option<SseEvent> {
 pub enum SseMsg {
     Event(SseEvent),
     State(ConnState),
+    /// Có byte mới từ stream (bất kỳ nội dung gì, kể cả keepalive) — UI cập
+    /// nhật mốc liveness và coi stream là Connected.
+    Activity,
 }
 
 /// Vòng đời SSE: chạy tới khi `stop` được bật. `on_msg` nhận event + trạng
@@ -132,28 +151,35 @@ pub fn run_sse_loop(
     };
     let mut failures: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
-        let attempt = connect_and_read(&base_url, &stop, &tx, &ctx_handle);
+        let progress = connect_and_read(&base_url, &stop, &tx, &ctx_handle);
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        // Một lần nối ĐÃ chảy byte (stream từng sống) chứng minh daemon tới
+        // được → reset bộ đếm TRƯỚC khi tính failure cho lần đứt này, để
+        // trạng thái không bị nhiễm số đếm cũ. Vòng lặp KHÔNG bao giờ bỏ
+        // cuộc: backoff chạm trần 8s rồi thử lại mãi tới khi stop.
+        if progress {
+            failures = 0;
         }
         failures += 1;
         let state = if failures >= 3 { ConnState::Lost } else { ConnState::Reconnecting };
         let _ = tx.send(SseMsg::State(state));
         wake(&tx, &ctx_handle);
         // ngủ backoff nhưng tỉnh ngay khi stop — và mốc 15s "mất kết nối"
-        // được UI suy từ last_event_at (SPEC §3.4), ở đây chỉ backoff.
+        // được UI suy từ mốc byte cuối (SPEC §3.4), ở đây chỉ backoff.
         let deadline = Instant::now() + Duration::from_secs(backoff_secs(failures));
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if attempt {
-            failures = 0;
-        }
     }
 }
 
-/// Một lần nối: xin ticket → mở stream → đọc tới khi đứt/lỗi.
-/// Trả true nếu đã từng nhận ít nhất 1 event (để reset bộ đếm backoff).
+/// Một lần nối: xin ticket MỚI (qua cùng helper header như mọi lần — xem
+/// api::sse_ticket_headers) → mở stream → đọc tới khi đứt/lỗi.
+/// Trả true nếu đã nhận ít nhất 1 byte (stream từng sống — để reset bộ đếm
+/// backoff). Mọi byte nhận được đều nuôi liveness qua SseMsg::Activity
+/// (gộp tối đa 1 lần/giây để không ngập kênh khi stream dày).
 fn connect_and_read(
     base_url: &str,
     stop: &Arc<AtomicBool>,
@@ -172,21 +198,41 @@ fn connect_and_read(
         Ok(r) => r,
         Err(_) => return false,
     };
-    let mut reader = BufReader::new(resp);
+    // Thread đọc dòng riêng: read_line của reqwest blocking không có
+    // timeout nên KHÔNG được chặn trực tiếp ở vòng này. Thread đọc chỉ
+    // việc đẩy từng dòng qua kênh; vòng chính chờ bằng recv_timeout nên
+    // luôn tỉnh để kiểm tra stop + watchdog im lặng. Khi vòng chính bỏ
+    // lần nối (im lặng quá hạn), kênh bị drop — thread đọc thoát ở lần
+    // gửi dòng kế tiếp; riêng trường hợp socket chết im lặng tuyệt đối,
+    // thread đọc kẹt trong read_line tới khi socket lỗi/tiến trình thoát
+    // (mỗi sự cố rò tối đa 1 thread đọc — ghi nhận, chấp nhận được).
+    let lines = spawn_line_reader(resp);
     let mut parser = SseParser::new();
-    let mut got_any = false;
-    let mut line = String::new();
+    let mut got_bytes = false;
+    let mut last_line_at = Instant::now();
+    let mut last_activity_sent: Option<Instant> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
-            return got_any;
+            return got_bytes;
         }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return got_any, // server đóng stream
-            Ok(_) => {
+        match lines.recv_timeout(Duration::from_millis(250)) {
+            Ok(LineMsg::Line(line)) => {
+                got_bytes = true;
+                last_line_at = Instant::now();
+                let due = last_activity_sent
+                    .map(|t| t.elapsed() >= Duration::from_secs(1))
+                    .unwrap_or(true);
+                if due {
+                    last_activity_sent = Some(Instant::now());
+                    let _ = tx.send(SseMsg::Activity);
+                    if let Ok(slot) = ctx_handle.lock() {
+                        if let Some(ctx) = slot.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 if let Some(block) = parser.feed_line(line.trim_end_matches('\n')) {
                     if let Some(ev) = decode_event(&block) {
-                        got_any = true;
                         let _ = tx.send(SseMsg::Event(ev));
                         if let Ok(slot) = ctx_handle.lock() {
                             if let Some(ctx) = slot.as_ref() {
@@ -196,9 +242,52 @@ fn connect_and_read(
                     }
                 }
             }
-            Err(_) => return got_any,
+            // Server đóng stream (EOF) hoặc lỗi đọc → reconnect ở vòng ngoài.
+            Ok(LineMsg::Eof) | Ok(LineMsg::Err) => return got_bytes,
+            Err(RecvTimeoutError::Timeout) => {
+                if last_line_at.elapsed() > STREAM_SILENCE_LIMIT {
+                    return got_bytes; // stream chết im lặng → bỏ, reconnect
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return got_bytes,
         }
     }
+}
+
+/// Thông điệp từ thread đọc dòng của 1 lần nối SSE.
+enum LineMsg {
+    Line(String),
+    Eof,
+    Err,
+}
+
+/// Dựng thread đọc dòng cho 1 stream: đẩy từng dòng (nguyên văn, còn \n)
+/// qua kênh; EOF/lỗi đọc thành thông điệp cuối rồi thread kết thúc.
+fn spawn_line_reader(resp: reqwest::blocking::Response) -> Receiver<LineMsg> {
+    let (tx, rx) = channel::<LineMsg>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(resp);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = tx.send(LineMsg::Eof);
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(LineMsg::Line(line.clone())).is_err() {
+                        break; // vòng chính đã bỏ lần nối này
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(LineMsg::Err);
+                    break;
+                }
+            }
+        }
+    });
+    rx
 }
 
 /// Chu kỳ poll dự phòng khi SSE hỏng.
@@ -230,12 +319,18 @@ pub fn should_fallback_poll(g: &PollGate) -> bool {
         && g.since_last_poll >= FALLBACK_POLL_INTERVAL
 }
 
-/// Trạng thái kết nối suy từ mốc sự kiện cuối (SPEC §3.4): > 15s không có
-/// event nào (kể cả keepalive nối được) trong lúc đáng lẽ đang nối → Lost.
-pub fn derive_state(last_event_at: Option<Instant>, now: Instant, reported: ConnState) -> ConnState {
+/// Cửa sổ im lặng byte cho phép trước khi tuyên Mất kết nối (SPEC §3.4).
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Trạng thái kết nối suy từ mốc BYTE cuối nhận được (SPEC §3.4): > 15s
+/// không có byte nào (event, keepalive, dòng trống — mọi thứ) trong lúc
+/// đáng lẽ đang nối → Lost. `last_activity_at` được UI cập nhật bởi cả
+/// SseMsg::Event lẫn SseMsg::Activity nên stream chỉ có keepalive vẫn
+/// được coi là sống.
+pub fn derive_state(last_activity_at: Option<Instant>, now: Instant, reported: ConnState) -> ConnState {
     if reported == ConnState::Connected {
-        if let Some(t) = last_event_at {
-            if now.duration_since(t) > Duration::from_secs(15) {
+        if let Some(t) = last_activity_at {
+            if now.duration_since(t) > SILENCE_LIMIT {
                 return ConnState::Lost;
             }
         }
@@ -330,5 +425,25 @@ mod tests {
         let fresh = now - Duration::from_secs(3);
         assert_eq!(derive_state(Some(fresh), now, ConnState::Connected), ConnState::Connected);
         assert_eq!(derive_state(None, now, ConnState::Reconnecting), ConnState::Reconnecting);
+    }
+
+    #[test]
+    fn liveness_from_byte_activity_keepalive_only() {
+        // Stream chỉ có keepalive (không event nào parse được): mốc byte
+        // được làm mới mỗi 10s → không bao giờ chạm cửa sổ im lặng 15s.
+        let t0 = Instant::now();
+        let mut last = t0;
+        for step in 1..=6u64 {
+            let now = t0 + Duration::from_secs(step * 10);
+            // trước khi byte keepalive của bước này tới: 10s im lặng — sống
+            assert_eq!(derive_state(Some(last), now, ConnState::Connected), ConnState::Connected);
+            last = now; // byte keepalive tới → mốc liveness nhảy
+        }
+        // ngừng keepalive hẳn: sau 15s im lặng byte → Lost
+        let after = last + Duration::from_secs(16);
+        assert_eq!(derive_state(Some(last), after, ConnState::Connected), ConnState::Lost);
+        // đúng biên 15s chưa Lost (điều kiện > 15s)
+        let edge = last + SILENCE_LIMIT;
+        assert_eq!(derive_state(Some(last), edge, ConnState::Connected), ConnState::Connected);
     }
 }

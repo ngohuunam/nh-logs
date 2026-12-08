@@ -397,8 +397,25 @@ impl ApiClient {
     }
 }
 
+/// Các header khai báo same-origin cho POST xin ticket SSE — hàm DÙNG CHUNG
+/// duy nhất cho mọi lần nối (lần đầu + mọi lần reconnect): Origin đúng origin
+/// của base_url + `Sec-Fetch-Site: same-origin`. Thiếu chúng daemon thật trả
+/// 403 "Same-origin CSRF failed" (xem đầu file). Tách thành hàm thuần để
+/// unit test khoá việc mọi attempt đều mang đúng cùng bộ header này.
+pub fn sse_ticket_headers(base_url: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("Origin", origin_of(base_url)),
+        ("Sec-Fetch-Site", "same-origin".to_string()),
+    ]
+}
+
 /// Client riêng cho SSE: KHÔNG timeout toàn cục (stream vô hạn — SPEC §13.4),
-/// chỉ connect_timeout ngắn để phát hiện daemon chết nhanh.
+/// chỉ connect_timeout ngắn để phát hiện daemon chết nhanh. LƯU Ý: reqwest
+/// bản blocking KHÔNG có read_timeout (chỉ bản async mới có — đã kiểm
+/// chứng trong source reqwest 0.12.28), nên việc chống stream im lặng/
+/// half-open do phía sse.rs đảm nhiệm bằng thread đọc riêng + watchdog
+/// im lặng 20s (xem sse::STREAM_SILENCE_LIMIT). Thiếu cơ chế đó, read_line
+/// chặn vô hạn và SSE chết hẳn không bao giờ tự hồi (lỗi v0.1.2).
 pub struct SseClient {
     base_url: String,
     http: reqwest::blocking::Client,
@@ -424,11 +441,11 @@ impl SseClient {
     /// (nguyên nhân SSE chết ở v0.1.1; probe 2026-12-07 xác minh có header
     /// thì 200 + stream `connected` chảy bình thường).
     pub fn sse_ticket(&self) -> Result<String, String> {
-        let resp = self
-            .http
-            .post(format!("{}/api/sse/ticket", self.base_url))
-            .header("Origin", origin_of(&self.base_url))
-            .header("Sec-Fetch-Site", "same-origin")
+        let mut req = self.http.post(format!("{}/api/sse/ticket", self.base_url));
+        for (name, value) in sse_ticket_headers(&self.base_url) {
+            req = req.header(name, value);
+        }
+        let resp = req
             .json(&serde_json::json!({}))
             .send()
             .map_err(|e| format!("Không xin được SSE ticket: {e}"))?;
@@ -531,6 +548,26 @@ mod tests {
         assert!(f.outcome.is_empty() && !f.has_failover && !f.protocol_bridged);
         let fs = f.query_string(false);
         assert!(!fs.contains("outcome=") && !fs.contains("has_failover"), "{fs}");
+    }
+    #[test]
+    fn sse_ticket_headers_stable_for_every_attempt() {
+        // Mọi lần nối (lần đầu + reconnect lần N) đều dựng header qua cùng
+        // một helper → bộ header phải y hệt nhau giữa các lần gọi, đúng
+        // origin của base_url, và không lẫn header auth bị cấm.
+        let first = sse_ticket_headers("http://127.0.0.1:8000");
+        for _ in 0..5 {
+            assert_eq!(sse_ticket_headers("http://127.0.0.1:8000"), first);
+        }
+        assert_eq!(
+            first,
+            vec![
+                ("Origin", "http://127.0.0.1:8000".to_string()),
+                ("Sec-Fetch-Site", "same-origin".to_string()),
+            ]
+        );
+        assert!(first.iter().all(|(n, _)| !n.eq_ignore_ascii_case("authorization")));
+        // base_url có path phụ / dấu / cuối vẫn cho origin sạch
+        assert_eq!(sse_ticket_headers("http://localhost:9000/sub/")[0].1, "http://localhost:9000");
     }
     #[test]
     fn urlencode_basic() {

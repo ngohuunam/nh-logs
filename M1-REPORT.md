@@ -266,3 +266,119 @@ Chủ dự án xem ảnh smoke v0.1.2 và chốt: hàng **vẫn quá dày — m�
 ### 13.5 Phát hành v0.1.2 (2026-12-07)
 
 - **Đã phát hành:** toàn bộ đợt sửa §13 (gồm §13.4 hàng 25px) ra mắt ở bản **v0.1.2** — https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.2 (asset `nh-logs-v0.1.2-windows-x64.exe` do CI windows-latest build từ tag `v0.1.2`).
+
+## 14. Đợt sửa v0.1.3 — tray + SSE recovery (theo chạy thật của chủ dự án)
+
+Chủ dự án chạy v0.1.2 trên Windows thật và báo 4 lỗi: (1) mở được một lúc
+là "Mất kết nối" và không bao giờ tự hồi; (2) thu nhỏ xuống system tray
+là không mở lại được; (3) không thoát được chương trình; (4) nút "Mở Web
+UI" bấm không có tác dụng — "system tray không làm gì được". Cả 4 đều nằm
+đúng vùng NOT_VERIFIED trước đây (tray runtime + SSE dài hạn trên Windows
+thật). Đợt này audit tận code path rồi sửa theo kiểu "đúng theo cấu
+trúc", không vá triệu chứng.
+
+### 14.1 Audit — root cause thật tìm thấy trong code
+
+**A. SSE không bao giờ hồi — hai root cause, một giả thuyết bị bác:**
+- *Bị bác:* nghi ngờ đường reconnect quên header same-origin. Đọc code:
+  `SseClient::sse_ticket()` (api.rs) mang Origin + Sec-Fetch-Site và được
+  gọi mới trong `connect_and_read` ở MỌI attempt (client mới mỗi lần) —
+  không hề lệch. Nay trích thành helper dùng chung duy nhất
+  `api::sse_ticket_headers()` + unit test khoá tính ổn định giữa các lần
+  dựng (mọi attempt N đều ra cùng bộ header).
+- *Root cause 1 (chính):* `ApiClient::new_sse` chỉ đặt
+  `connect_timeout(5s)`; vòng đọc chặn trực tiếp trên
+  `BufReader::read_line` của reqwest blocking — API này của reqwest
+  0.12.28 KHÔNG có read_timeout (đã kiểm chứng trong source crate:
+  `read_timeout` chỉ có ở ClientBuilder bản async). Stream im lặng/
+  half-open (daemon hiccup, socket treo) → read_line chặn VÔ HẠN: thread
+  SSE không EOF, không lỗi, không reconnect, không kiểm tra lại cờ stop.
+  UI suy "Mất kết nối" sau 15s và không gì cứu được nữa — khớp triệu
+  chứng "mở được 1 lúc là mất kết nối" rồi chết hẳn.
+- *Root cause 2:* liveness tính theo EVENT ĐÃ PARSE — `last_event_at`
+  chỉ cập nhật khi có `SseMsg::Event`. Dòng comment keepalive (`: ...`)
+  bị `SseParser` nuốt im lặng → stream khỏe nhưng yên tĩnh (chỉ
+  keepalive chảy) vẫn bị tuyên Lost sau 15s.
+- *Vệ sinh kèm:* bộ đếm failure của vòng reconnect được reset SAU khi đã
+  phát trạng thái + ngủ backoff, nên lần đứt sau một phiên sống vẫn bị
+  nhiễm số đếm cũ.
+
+**B. Tray chết hoàn toàn — deadlock theo thiết kế:**
+- Sự kiện tray chỉ được đọc bằng `TrayHandle::poll_action()` (try_recv)
+  NGAY TRONG `egui update()`. Khi cửa sổ ẩn xuống tray, update() ngừng
+  chạy (không còn frame) → đoạn code duy nhất có thể hiện lại cửa sổ chỉ
+  chạy khi cửa sổ đang được vẽ. Menu Thoát cũng nằm trong cùng poll đó
+  → cả "không mở lại được" lẫn "không thoát được" cùng một gốc. Tray
+  icon bản thân được tạo đúng thread (main thread, trong closure tạo
+  app của eframe) và tạo thành công — chết ở khâu *phân phối sự kiện*,
+  không phải khâu tạo icon.
+
+**C. "Mở Web UI" im lặng:**
+- `open_browser` bản Windows chạy `cmd /C start "" <url>` và NUỐT kết
+  quả (`let _ =`). cmd là tiến trình console; spawn từ app
+  GUI-subsystem (không console, từ đợt sửa v0.1.2) hỏng mà không để lại
+  dấu vết nào trong UI — bấm nút như không.
+
+### 14.2 Cách sửa
+
+- **SSE:** mỗi lần nối có 1 thread đọc dòng riêng đẩy từng dòng qua mpsc;
+  vòng chính chờ bằng `recv_timeout(250ms)` nên luôn tỉnh để kiểm tra
+  stop và chạy watchdog im lặng `STREAM_SILENCE_LIMIT = 20s` — quá 20s
+  không một dòng nào thì bỏ lần nối, reconnect bằng TICKET MỚI (backoff
+  1/2/4/8s giữ nguyên, vòng lặp không bao giờ bỏ cuộc). Mọi byte nhận
+  được (event, keepalive, dòng trống) đều nuôi liveness qua
+  `SseMsg::Activity` (gộp ≤1/giây); `derive_state` nay đo từ mốc BYTE
+  cuối, giữ nguyên cửa sổ 15s của SPEC §3.4. Reset bộ đếm failure được
+  chuyển lên trước khi tính trạng thái khi lần nối đã chảy byte. Đánh
+  đổi đã ghi trong code: socket chết im lặng tuyệt đối có thể rò tối đa
+  1 thread đọc/sự cố (kẹt trong read_line tới khi socket lỗi hoặc tiến
+  trình thoát).
+- **Tray:** thêm thread pump sự kiện riêng (`TrayHandle::
+  spawn_event_pump`, chỉ Windows): CHẶN trên `MenuEvent::receiver()`
+  (recv_timeout 200ms để còn liếc `TrayIconEvent`), dịch sang
+  `TrayAction`, gửi mpsc về app và gọi `Context::request_repaint()`
+  qua ctx_handle dùng chung — đánh thức được egui kể cả khi cửa sổ đang
+  ẩn. update() chỉ rút action ra xử lý (Show → Visible(true)+Focus;
+  double-click icon = Show). Thoát đi qua `quit_app()` dùng chung: đặt
+  cờ `quitting` (close_requested không còn bị chặn xuống tray), dừng
+  SSE, `ViewportCommand::Close`, rồi `std::process::exit(0)` làm đường
+  ra bảo đảm. Đóng cửa sổ chỉ thu xuống tray KHI tray tạo thành công;
+  tray hỏng → đóng là thoát. Thêm nút **"Thoát"** trong cửa sổ Cấu hình
+  — đường thoát độc lập hoàn toàn với tray.
+- **Mở Web UI:** Windows chuyển sang `rundll32
+  url.dll,FileProtocolHandler <url>` (mở URL chuẩn, không cần console);
+  `open_browser` trả `Result` và cả 3 điểm gọi (nút topbar, menu tray,
+  nút "Mở leg trong Web UI" ở panel chi tiết) đi qua `open_web_ui()`
+  duy nhất — lỗi hiện đỏ ngay trên topbar (`browser_note`), hết fail
+  im lặng.
+
+### 14.3 Kiểm chứng
+
+- `cargo test --release`: **62/62 PASS** (60 cũ + 2 mới:
+  `api::sse_ticket_headers_stable_for_every_attempt`,
+  `sse::liveness_from_byte_activity_keepalive_only`; test backoff cũ
+  giữ nguyên).
+- Self-test với stub: **15/15 PASS** (14 cũ + case mới
+  `v13-sse-reconnect`: stub phát connected + request_logged rồi đóng
+  stream → `run_sse_loop` thật của app tự xin ticket MỚI — stub bắt
+  CSRF + ticket dùng 1 lần nên thiếu header là không qua — và nhận
+  `connected` lần 2, connected_count=2).
+- `cargo check --target x86_64-pc-windows-gnu`: **PASS** — đường tray
+  pump (tray-icon MenuEvent/TrayIconEvent receivers) compile cho
+  Windows.
+- Build release Linux OK; smoke Xvfb 1600×900 với stub: app mở, bảng +
+  chip + toast render đúng, chấm trạng thái hiện "Đang nối lại…" đúng
+  nhịp stub đóng/mở stream liên tục (ảnh /tmp/nh-logs-v13-smoke.png).
+
+### 14.4 NOT_VERIFIED (chỉ chủ dự án chốt được ở lần chạy tới)
+
+- **Tray runtime trên Windows thật:** menu tray mở lại cửa sổ sau khi
+  ẩn, double-click, Thoát từ tray — mới chứng minh ở mức compile
+  (windows-gnu check) + kiến trúc pump; hành vi thật trên desktop
+  Windows chỉ khẳng định được khi chủ dự án chạy bản mới.
+- **SSE dài hạn với daemon thật:** vòng reconnect + watchdog đã chứng
+  minh với stub mô hình đúng daemon (CSRF, ticket 1 lần, đóng stream);
+  độ ổn định nhiều giờ với daemon thật (keepalive cadence thật của
+  daemon, các kiểu rớt mạng thật) vẫn cần lần chạy thật tiếp theo.
+- Commit local, **chưa push/tag/bump version** (Cargo.toml giữ 0.1.2) —
+  chờ lệnh phát hành v0.1.3.

@@ -301,6 +301,9 @@ fn run_self_test(args: &[String]) -> i32 {
     // ---- M4: SSE — ticket, connected + request_logged, server đóng ----
     book.case("m4-sse", self_test_sse(&base), "connected + request_logged + đóng stream");
 
+    // ---- v0.1.3: SSE tự reconnect sau khi stub giết stream giữa chừng ----
+    book.case("v13-sse-reconnect", self_test_sse_reconnect(&base), "stream bị đóng -> ticket MỚI (kèm header) -> connected lần 2");
+
     if book.failures == 0 {
         println!("SELF-TEST OK");
         0
@@ -348,6 +351,43 @@ fn self_test_sse_fail(base: &str) -> bool {
     })();
     let reset_ok = set_fail(false);
     result.is_some() && reset_ok
+}
+
+/// v0.1.3 — kiểm vòng reconnect THẬT của app (sse::run_sse_loop): stub
+/// phát connected + request_logged rồi ĐÓNG stream (EOF). Client phải tự
+/// backoff, xin ticket MỚI (ticket stub dùng 1 lần + bắt buộc khai báo
+/// same-origin — thiếu header là 403, không có connected lần 2) và nhận
+/// `connected` lần hai. Đây là bằng chứng đường reconnect mang đúng cùng
+/// bộ header như lần nối đầu. Timeout tổng 25s.
+fn self_test_sse_reconnect(base: &str) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    let (tx, rx) = std::sync::mpsc::channel::<sse::SseMsg>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let base_owned = base.to_string();
+    let handle = std::thread::spawn(move || {
+        sse::run_sse_loop(base_owned, stop2, tx, Arc::new(Mutex::new(None)));
+    });
+    let mut connected = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline && connected < 2 {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(sse::SseMsg::Event(sse::SseEvent::Connected)) => connected += 1,
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    // Thread thoát khi thấy stop (vòng chính kiểm tra stop mỗi 250ms;
+    // đang backoff thì tỉnh trong 100ms). Trần chờ 25s cho dư.
+    let join_deadline = Instant::now() + Duration::from_secs(25);
+    while !handle.is_finished() && Instant::now() < join_deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("sse reconnect detail: connected_count={connected}");
+    connected >= 2
 }
 
 /// SSE self-test: xin ticket, đọc stream ở thread riêng, chờ nhận đủ
