@@ -29,6 +29,8 @@ pub enum TrayAction {
     /// v0.1.10: subclass proc Win32 đã tự ẩn cửa sổ khi bắt WM_CLOSE —
     /// action này chỉ để app đồng bộ cờ window_hidden.
     HideToTray,
+    /// v0.1.13: bật/tắt chế độ thu nhỏ.
+    ToggleMini,
 }
 
 /// ID cố định của các mục menu tray — dùng chung cho create(), thread
@@ -38,6 +40,7 @@ pub const ID_ERRORS: &str = "only_errors";
 pub const ID_PAUSE: &str = "toggle_pause";
 pub const ID_WEBUI: &str = "open_webui";
 pub const ID_QUIT: &str = "quit";
+pub const ID_MINI: &str = "toggle_mini";
 
 /// Tiêu đề cửa sổ DUY NHẤT của app, kèm version (chủ yêu cầu
 /// 2026-12-09): mọi ảnh chụp / log đều tự khai đang chạy bản nào, hết
@@ -47,6 +50,31 @@ pub fn window_title() -> String {
     format!("NH Logs v{}", env!("CARGO_PKG_VERSION"))
 }
 
+/// Đặt độ mờ TOÀN CỬA SỔ (1.0 = đặc, 0.65 = trong suốt 35% — chế độ
+/// thu nhỏ v0.1.13). egui 0.29 không có ViewportCommand cho opacity
+/// nên Windows làm thẳng bằng Win32 layered window (xem imp); nền tảng
+/// khác là no-op (thu nhỏ vẫn chạy, chỉ không trong suốt).
+pub fn set_window_opacity(alpha: f32) {
+    #[cfg(windows)]
+    imp::set_window_opacity(alpha);
+    #[cfg(not(windows))]
+    let _ = alpha;
+}
+
+/// Hiện cửa sổ chính bằng Win32 (đường pump tray dùng) — cho các
+/// nơi khác trong app cần kéo cửa sổ lên, vd bấm vào thẻ toast khi
+/// cửa sổ đang thu ở tray. Ngoài Windows: no-op, trả false.
+pub fn show_main_window() -> bool {
+    #[cfg(windows)]
+    {
+        imp::win32_show_main_window()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn action_for_id(id: &str) -> Option<TrayAction> {
     match id {
         ID_SHOW => Some(TrayAction::Show),
@@ -54,6 +82,7 @@ pub fn action_for_id(id: &str) -> Option<TrayAction> {
         ID_PAUSE => Some(TrayAction::TogglePause),
         ID_WEBUI => Some(TrayAction::OpenWebUi),
         ID_QUIT => Some(TrayAction::Quit),
+        ID_MINI => Some(TrayAction::ToggleMini),
         _ => None,
     }
 }
@@ -216,6 +245,53 @@ mod imp {
         if pid == me { hwnd } else { 0 }
     }
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn SetWindowLongW(hwnd: isize, index: i32, new_long: i32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
+    }
+
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_LAYERED: i32 = 0x0008_0000;
+    const LWA_ALPHA: u32 = 0x2;
+
+    /// Đặt độ mờ cửa sổ qua layered window (WS_EX_LAYERED +
+    /// LWA_ALPHA). Chạy ở thread riêng chờ HWND xuất hiện (tối đa ~5s)
+    /// để gọi lúc nào cũng được, kể cả ngay frame đầu. alpha 1.0 giữ
+    /// nguyên cờ layered với alpha 255 — gỡ cờ gây chớp không cần thiết.
+    pub fn set_window_opacity(alpha: f32) {
+        std::thread::spawn(move || {
+            let mut hwnd = 0isize;
+            for _ in 0..500 {
+                hwnd = find_main_hwnd();
+                if hwnd != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if hwnd == 0 {
+                crate::log::line("window opacity: window not found");
+                return;
+            }
+            let byte = (alpha.clamp(0.05, 1.0) * 255.0) as u8;
+            // Áp 3 nhịp (0ms / +250ms / +750ms): thắng cuộc đua với
+            // winit khi nó xử lý lệnh Decorations đổi style cửa sổ
+            // ngay sau đó — áp một lần duy nhất có thể bị ghi đè.
+            for delay_ms in [0u64, 250, 500] {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                let ok = unsafe {
+                    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                    SetLayeredWindowAttributes(hwnd, 0, byte, LWA_ALPHA)
+                };
+                crate::log::line(&format!("window opacity {alpha} -> set ok={ok}"));
+            }
+        });
+    }
+
     /// Gắn subclass chặn WM_CLOSE ngay khi HWND xuất hiện (cửa sổ được
     /// tạo trước app factory nên thường thấy ngay vòng đầu).
     fn install_close_subclass() {
@@ -281,7 +357,7 @@ mod imp {
     /// Tìm HWND cửa sổ chính theo tiêu đề "NH Logs" + khớp PID tiến trình
     /// này (tránh đụng cửa sổ trùng tên của app khác), rồi hiện bằng
     /// ShowWindow. Trả về true nếu đã gọi được ShowWindow đúng cửa sổ.
-    fn win32_show_main_window() -> bool {
+    pub(super) fn win32_show_main_window() -> bool {
         let title: Vec<u16> = super::window_title().encode_utf16().chain(std::iter::once(0)).collect();
         let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
         if hwnd == 0 {
@@ -354,12 +430,14 @@ mod imp {
         let pause = MenuItem::with_id(super::ID_PAUSE, "Tạm dừng LIVE", true, None);
         let webui = MenuItem::with_id(super::ID_WEBUI, "Mở Web UI", true, None);
         let quit = MenuItem::with_id(super::ID_QUIT, "Thoát", true, None);
+        let mini = MenuItem::with_id(super::ID_MINI, "Thu nhỏ / Mở rộng", true, None);
         let menu = Menu::new();
         menu.append_items(&[
             &show,
             &errors,
             &pause,
             &webui,
+            &mini,
             &tray_icon::menu::PredefinedMenuItem::separator(),
             &quit,
         ])

@@ -60,6 +60,9 @@ pub struct Config {
     pub win_w: Option<f32>,
     #[serde(default)]
     pub win_h: Option<f32>,
+    /// v0.1.13: chế độ thu nhỏ (chỉ 3 dòng log + nền trong suốt 65%).
+    #[serde(default)]
+    pub mini_mode: bool,
 }
 
 fn default_since_preset() -> String {
@@ -107,6 +110,7 @@ impl Default for Config {
             win_y: None,
             win_w: None,
             win_h: None,
+            mini_mode: false,
         }
     }
 }

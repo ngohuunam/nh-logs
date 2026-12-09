@@ -125,6 +125,8 @@ struct ToastCard {
     title: String,
     body: String,
     request_id: Option<String>,
+    /// v0.1.13: mốc tạo — toast tự hết hạn sau 10s như toast thật.
+    created: Instant,
 }
 
 pub struct NhLogsApp {
@@ -202,6 +204,17 @@ pub struct NhLogsApp {
     /// phục vị trí/kích thước, và sync hình học phải bỏ qua trạng thái
     /// sinh này kẻo ghi đè hình học đã nhớ bằng (-32000,-32000)/1×1.
     offscreen_start: bool,
+    /// v0.1.13: chế độ thu nhỏ — cửa sổ chỉ còn header + 3 dòng log đầu
+    /// tiên, nền trong suốt 65% (opacity 0.65 qua Win32 layered window).
+    mini_mode: bool,
+    mini_applied: bool,
+    /// v0.1.13: id các request ở trang 1 của lần tải trước — nền cho cơ
+    /// chế toast dự phòng theo DIFF lần tải (xem feed_toast).
+    seen_page_ids: std::collections::HashSet<String>,
+    /// Id đã bắn toast (cả đường SSE lẫn diff) — chống toast trùng.
+    toasted_ids: std::collections::HashSet<String>,
+    /// Bỏ qua diff-toast ở lần tải kế tiếp (lần tải đầu, sau đổi lọc).
+    suppress_diff_toast: bool,
     // cửa sổ đang ẩn xuống tray — khi ẩn, update() tự hẹn repaint 400ms
     // để còn rút sự kiện tray (v0.1.4, xem update()).
     window_hidden: bool,
@@ -277,6 +290,7 @@ impl NhLogsApp {
         let saved_live_on = cfg.live_on;
         let tray = crate::tray::create("NH Logs — đang kết nối…");
         let offscreen_start = cfg.start_in_tray && tray.is_some();
+        let saved_mini_mode = cfg.mini_mode;
         let mut app = Self {
             cfg,
             mode,
@@ -333,6 +347,11 @@ impl NhLogsApp {
             theme_applied: false,
             started_hidden: false,
             offscreen_start,
+            mini_mode: saved_mini_mode,
+            mini_applied: false,
+            seen_page_ids: std::collections::HashSet::new(),
+            toasted_ids: std::collections::HashSet::new(),
+            suppress_diff_toast: true,
             window_hidden: false,
             state_dirty: false,
             last_state_save: Instant::now(),
@@ -460,6 +479,7 @@ impl NhLogsApp {
     fn apply_filter_change(&mut self) {
         self.page = 1;
         self.new_rows = 0;
+        self.suppress_diff_toast = true;
         self.start_load();
     }
 
@@ -578,26 +598,16 @@ impl NhLogsApp {
                     SseEvent::RequestLogged(item) => {
                         if item.outcome_category == "final_error" {
                             self.unseen_errors += 1;
+                            // Log chẩn đoán (v0.1.13): final_error qua SSE
+                            // rất thưa (~1% traffic) nên ghi lại được —
+                            // lần sau có phàn nàn "không thấy toast" là
+                            // nhìn log biết ngay event có tới hay không.
+                            crate::log::line(&format!(
+                                "sse final_error {} (live={} toast_setting={})",
+                                item.request_id, self.live_on, self.cfg.toast_on_final_error
+                            ));
                             if self.live_on && self.cfg.toast_on_final_error {
-                                match self.grouper.feed(item.clone(), Instant::now()) {
-                                    Some(ToastAction::Single(it)) => {
-                                        let title = crate::toast::toast_title(&it);
-                                        let hops = badge::parse_hops(&it.path_summary, true);
-                                        self.push_toast(
-                                            title,
-                                            badge::path_display(&hops),
-                                            Some(it.request_id.clone()),
-                                        );
-                                    }
-                                    Some(ToastAction::Summary(n)) => {
-                                        self.push_toast(
-                                            "Nhiều request lỗi cuối".to_string(),
-                                            format!("{n} request lỗi cuối trong 30 giây gần nhất"),
-                                            None,
-                                        );
-                                    }
-                                    None => {}
-                                }
+                                self.feed_toast(item.clone());
                             }
                         }
                         // Làm mới dữ liệu theo §8: LIVE bật + không tạm dừng +
@@ -614,10 +624,45 @@ impl NhLogsApp {
         }
     }
 
+    /// Nạp 1 final_error vào bộ gộp toast — dùng chung cho đường SSE
+    /// (chính) và đường diff lần tải (dự phòng). toasted_ids chống
+    /// trùng giữa hai đường.
+    fn feed_toast(&mut self, item: crate::models::RequestLoggedEvent) {
+        if self.toasted_ids.contains(&item.request_id) {
+            return;
+        }
+        match self.grouper.feed(item.clone(), Instant::now()) {
+            Some(ToastAction::Single(it)) => {
+                self.toasted_ids.insert(it.request_id.clone());
+                let title = crate::toast::toast_title(&it);
+                let hops = badge::parse_hops(&it.path_summary, true);
+                self.push_toast(
+                    title,
+                    badge::path_display(&hops),
+                    Some(it.request_id.clone()),
+                );
+                crate::log::line(&format!("toast: single {}", it.request_id));
+            }
+            Some(ToastAction::Summary(n)) => {
+                self.toasted_ids.insert(item.request_id.clone());
+                self.push_toast(
+                    "Nhiều request lỗi cuối".to_string(),
+                    format!("{n} request lỗi cuối trong 30 giây gần nhất"),
+                    None,
+                );
+                crate::log::line(&format!("toast: summary {n}"));
+            }
+            None => {}
+        }
+        if self.toasted_ids.len() > 1000 {
+            self.toasted_ids.clear();
+        }
+    }
+
     fn push_toast(&mut self, title: String, body: String, request_id: Option<String>) {
         let id = self.next_toast_id;
         self.next_toast_id += 1;
-        self.toasts.push(ToastCard { id, title, body, request_id });
+        self.toasts.push(ToastCard { id, title, body, request_id, created: Instant::now() });
         // Chống tràn: giữ tối đa 4 toast, bỏ cũ nhất.
         while self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -1053,6 +1098,7 @@ impl NhLogsApp {
             if c.tag_filter != self.tag_filter { c.tag_filter = self.tag_filter.clone(); self.state_dirty = true; }
             if c.triage != self.triage { c.triage = self.triage; self.state_dirty = true; }
             if c.live_on != self.live_on { c.live_on = self.live_on; self.state_dirty = true; }
+            if c.mini_mode != self.mini_mode { c.mini_mode = self.mini_mode; self.state_dirty = true; }
         }
         let (pos, size) = if self.offscreen_start {
             (None, None) // đang ở trạng thái sinh 1×1 ngoài màn hình — không ghi
@@ -1119,10 +1165,24 @@ impl eframe::App for NhLogsApp {
                     // start_in_tray nhưng tray dựng hỏng: cửa sổ đang ẩn
                     // theo builder — hiện lại ngay, không kẹt người dùng.
                     crate::log::line("start_in_tray but NO tray -> show window");
-                    self.restore_geometry_cmds(ctx);
+                    if self.mini_mode {
+                        self.mini_applied = true;
+                        self.apply_mini_size(ctx);
+                        crate::tray::set_window_opacity(0.65);
+                    } else {
+                        self.restore_geometry_cmds(ctx);
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
             }
+        }
+        // v0.1.13: khôi phục chế độ thu nhỏ đã nhớ từ lần chạy trước
+        // (áp cỡ + opacity một lần ở frame đầu).
+        if self.mini_mode && !self.mini_applied {
+            self.mini_applied = true;
+            self.apply_mini_size(ctx);
+            crate::tray::set_window_opacity(0.65);
+            crate::log::line("mini mode restored from config");
         }
         // Đóng cửa sổ = thu xuống tray CHỈ khi tray dựng thành công và
         // không phải đang thoát thật (SPEC §5). Tray hỏng/không có → đóng
@@ -1180,6 +1240,41 @@ impl eframe::App for NhLogsApp {
                 Msg::Logs(Ok(res)) => {
                     self.total = res.total;
                     self.summary = res.summary;
+                    // v0.1.13 — toast DỰ PHÒNG theo diff lần tải: đường
+                    // SSE là đường chính, nhưng nếu event final_error
+                    // không tới được app (payload lệch hoặc SSE đứt —
+                    // poll dự phòng vẫn tải dữ liệu đều) thì request lỗi
+                    // MỚI xuất hiện ở trang 1 vẫn phải nổ toast. Chủ báo
+                    // 2026-12-09 22:30: có req lỗi mà không thấy toast.
+                    if self.page == 1 {
+                        if self.loaded_once
+                            && !self.suppress_diff_toast
+                            && self.live_on
+                            && self.cfg.toast_on_final_error
+                        {
+                            for it in &res.items {
+                                if it.outcome_category == "final_error"
+                                    && !self.seen_page_ids.contains(&it.request_id)
+                                {
+                                    self.feed_toast(crate::models::RequestLoggedEvent {
+                                        request_id: it.request_id.clone(),
+                                        outcome_category: it.outcome_category.clone(),
+                                        client_id: it.client_id.clone(),
+                                        client_label: it.client_label.clone(),
+                                        model_id: it.model_id.clone(),
+                                        timestamp: it.timestamp,
+                                        status_code: it.status_code,
+                                        final_error_class: it.final_error_class.clone(),
+                                        final_error_message: it.final_error_message.clone(),
+                                        path_summary: it.path_summary.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        self.suppress_diff_toast = false;
+                        self.seen_page_ids =
+                            res.items.iter().map(|i| i.request_id.clone()).collect();
+                    }
                     self.items = res.items;
                     if self.selected.map(|s| s >= self.items.len()).unwrap_or(false) {
                         self.selected = None;
@@ -1303,6 +1398,11 @@ impl eframe::App for NhLogsApp {
                 Msg::Sse(m) => self.handle_sse(m),
             }
         }
+        // Còn toast sống thì hẹn frame đều để toast tự hết hạn đúng
+        // 10s kể cả khi cửa sổ chính đang rảnh (v0.1.13).
+        if !self.toasts.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         // Poll dự phòng (v0.1.2): SSE không Connected thì tự tải lại trang 1
         // mỗi 10s theo đúng luật làm mới LIVE — dữ liệu không bao giờ đứng
         // yên kể cả khi kênh SSE hỏng hẳn. SSE nối lại là poll tự tắt.
@@ -1330,6 +1430,42 @@ impl eframe::App for NhLogsApp {
         }
 
         self.handle_keys(ctx);
+        self.render_toast_window(ctx);
+        if self.mini_mode {
+            // Chế độ thu nhỏ v2: ẨN HẾT — cửa sổ không trang trí, panel
+            // không khung, bảng không header: chỉ còn đúng 3 hàng log
+            // trên nền trong suốt 65%. Bung ra bằng double-click lên
+            // dải, phím F9, hoặc menu tray. Kéo chuột trên dải để di
+            // chuyển cửa sổ (không còn thanh tiêu đề để kéo).
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    if self.loading && !self.loaded_once {
+                        ui.label("Đang tải…");
+                        return;
+                    }
+                    if let Some(err) = &self.error {
+                        ui.colored_label(
+                            Color32::from_rgb(0xDC, 0x26, 0x26),
+                            format!("Lỗi: {err}"),
+                        );
+                    }
+                    self.render_table(ui);
+                });
+            let (dbl, pressed) = ctx.input(|i| {
+                (
+                    i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                    i.pointer.button_pressed(egui::PointerButton::Primary),
+                )
+            });
+            if dbl {
+                self.set_mini(ctx, false);
+            } else if pressed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            self.update_tray_tooltip();
+            return;
+        }
         self.render_topbar(ctx);
         self.render_filters(ctx);
         self.render_pagination(ctx);
@@ -1372,7 +1508,6 @@ impl eframe::App for NhLogsApp {
             }
         });
         self.render_detail_panel(ctx);
-        self.render_toasts(ctx);
         self.render_settings(ctx);
         self.update_tray_tooltip();
     }
@@ -1393,13 +1528,49 @@ impl NhLogsApp {
         }
     }
 
+    /// Thu cửa sổ về cỡ dải thu nhỏ: giữ nguyên bề rộng hiện tại, cao
+    /// vừa đúng 3 hàng (3×26 = 78) — và TẮT trang trí cửa sổ (thanh
+    /// tiêu đề/nút) để chỉ còn đúng 3 hàng log (mini v2).
+    fn apply_mini_size(&self, ctx: &egui::Context) {
+        let w = ctx
+            .input(|i| i.viewport().inner_rect.map(|r| r.width()))
+            .filter(|w| *w >= 500.0)
+            .or(self.cfg.win_w)
+            .unwrap_or(1440.0);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, 80.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+    }
+
+    /// Bật/tắt chế độ thu nhỏ (v0.1.13 — lệnh của chủ 2026-12-09 22:26):
+    /// cửa sổ chỉ còn 3 dòng log đầu tiên + nền trong suốt 65%. Thoát
+    /// thu nhỏ = về hình học đã nhớ + opacity 1.0.
+    fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
+        if self.mini_mode == on {
+            return;
+        }
+        self.mini_mode = on;
+        self.mini_applied = true;
+        if on {
+            self.apply_mini_size(ctx);
+            crate::tray::set_window_opacity(0.65);
+            crate::log::line("mini mode ON");
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            self.restore_geometry_cmds(ctx);
+            crate::tray::set_window_opacity(1.0);
+            crate::log::line("mini mode OFF");
+        }
+    }
+
     /// Xử lý 1 action từ tray (đi qua pump thread + mpsc, xem tray.rs).
     fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
         match action {
             TrayAction::Show => {
                 if self.offscreen_start {
                     self.offscreen_start = false;
-                    self.restore_geometry_cmds(ctx);
+                    if !self.mini_mode {
+                        self.restore_geometry_cmds(ctx);
+                    }
                     crate::log::line("window restored from off-screen start");
                 }
                 self.window_hidden = false;
@@ -1414,7 +1585,9 @@ impl NhLogsApp {
             TrayAction::OnlyErrors => {
                 if self.offscreen_start {
                     self.offscreen_start = false;
-                    self.restore_geometry_cmds(ctx);
+                    if !self.mini_mode {
+                        self.restore_geometry_cmds(ctx);
+                    }
                     crate::log::line("window restored from off-screen start");
                 }
                 self.window_hidden = false;
@@ -1435,6 +1608,10 @@ impl NhLogsApp {
             }
             TrayAction::OpenWebUi => self.open_web_ui(),
             TrayAction::Quit => self.quit_app(ctx),
+            TrayAction::ToggleMini => {
+                let on = !self.mini_mode;
+                self.set_mini(ctx, on);
+            }
             TrayAction::HideToTray => {
                 // Cửa sổ đã bị ẩn ở mức Win32 bởi subclass proc (tray.rs)
                 // ngay khi người dùng bấm X — ở đây chỉ đồng bộ trạng
@@ -1489,13 +1666,14 @@ impl NhLogsApp {
     /// chi tiết · ↑/↓ di chuyển chọn. Bỏ qua khi đang gõ trong ô nhập.
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let editing = ctx.memory(|m| m.focused().is_some());
-        let (esc, enter, up, down, f5, ctrl_r, ctrl_f, ctrl_e, space, one, two) = ctx.input(|i| {
+        let (esc, enter, up, down, f5, ctrl_r, ctrl_f, ctrl_e, space, one, two, f9) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::F9),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::R),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::F),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::E),
@@ -1519,6 +1697,10 @@ impl NhLogsApp {
         }
         if ctrl_e {
             self.start_export("csv");
+        }
+        if f9 {
+            let on = !self.mini_mode;
+            self.set_mini(ctx, on);
         }
         if space {
             self.paused = !self.paused;
@@ -1628,6 +1810,13 @@ impl NhLogsApp {
                 }
                 if ui.button("Cấu hình").clicked() {
                     self.show_settings = !self.show_settings;
+                }
+                if ui
+                    .button("Thu nhỏ")
+                    .on_hover_text("Thu cửa sổ còn 3 dòng log + nền trong suốt 65% (F9)")
+                    .clicked()
+                {
+                    self.set_mini(ctx, true);
                 }
             });
         });
@@ -1943,7 +2132,17 @@ impl NhLogsApp {
         let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
         let mut clicked: Option<usize> = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            let total_h = HEADER_H + 1.0 + self.items.len() as f32 * (ROW_H + 1.0);
+            // v0.1.13: chế độ thu nhỏ chỉ vẽ 3 hàng đầu tiên.
+            let row_count = if self.mini_mode {
+                self.items.len().min(3)
+            } else {
+                self.items.len()
+            };
+            // Mini v2 (chủ sửa 2026-12-09 22:56): KHÔNG header — ẩn hết
+            // tất cả, chỉ còn đúng 3 hàng trong bảng.
+            let header_h = if self.mini_mode { 0.0 } else { HEADER_H };
+            let lead = if self.mini_mode { 0.0 } else { 1.0 };
+            let total_h = header_h + lead + row_count as f32 * (ROW_H + 1.0);
             let (area, _) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::hover());
             let painter = ui.painter_at(area);
             // v0.1.9: MỘT cỡ chữ 12 cho toàn bảng (header, mọi cột, badge)
@@ -1961,21 +2160,23 @@ impl NhLogsApp {
                     egui::vec2(widths[i], row.height()),
                 )
             };
-            // ---- Header (cùng xs với mọi hàng) ----
-            let head_row = egui::Rect::from_min_size(area.min, egui::vec2(total_w, HEADER_H));
-            for (i, h) in headers.iter().enumerate() {
-                let cell = cell_of(&head_row, i);
-                if matches!(i, 6 | 7 | 8) {
-                    painter.text(right(&cell), egui::Align2::RIGHT_CENTER, *h, font_head.clone(), text_color);
-                } else {
-                    painter.text(left(&cell), egui::Align2::LEFT_CENTER, *h, font_head.clone(), text_color);
+            // ---- Header (cùng xs với mọi hàng; mini thì bỏ hẳn) ----
+            if !self.mini_mode {
+                let head_row = egui::Rect::from_min_size(area.min, egui::vec2(total_w, HEADER_H));
+                for (i, h) in headers.iter().enumerate() {
+                    let cell = cell_of(&head_row, i);
+                    if matches!(i, 6 | 7 | 8) {
+                        painter.text(right(&cell), egui::Align2::RIGHT_CENTER, *h, font_head.clone(), text_color);
+                    } else {
+                        painter.text(left(&cell), egui::Align2::LEFT_CENTER, *h, font_head.clone(), text_color);
+                    }
                 }
+                let sep_y = area.min.y + HEADER_H + 0.5;
+                painter.line_segment(
+                    [egui::pos2(area.min.x, sep_y), egui::pos2(area.min.x + total_w, sep_y)],
+                    egui::Stroke::new(1.0, sep_color),
+                );
             }
-            let sep_y = area.min.y + HEADER_H + 0.5;
-            painter.line_segment(
-                [egui::pos2(area.min.x, sep_y), egui::pos2(area.min.x + total_w, sep_y)],
-                egui::Stroke::new(1.0, sep_color),
-            );
             // ---- Hàng dữ liệu ----
             let pointer_pos = ui.input(|inp| inp.pointer.hover_pos());
             let mut tooltip: Option<String> = None;
@@ -1988,8 +2189,8 @@ impl NhLogsApp {
                     }
                 }
             };
-            for (idx, item) in self.items.iter().enumerate() {
-                let top = area.min.y + HEADER_H + 1.0 + idx as f32 * (ROW_H + 1.0);
+            for (idx, item) in self.items.iter().enumerate().take(row_count) {
+                let top = area.min.y + header_h + lead + idx as f32 * (ROW_H + 1.0);
                 let row = egui::Rect::from_min_size(egui::pos2(area.min.x, top), egui::vec2(total_w, ROW_H));
                 let is_final_error = item.outcome_category == "final_error";
                 let is_selected = self.selected == Some(idx);
@@ -2144,7 +2345,7 @@ impl NhLogsApp {
                 });
             }
         });
-        if let Some(idx) = clicked {
+        if let Some(idx) = clicked.filter(|_| !self.mini_mode) {
             self.selected = Some(idx);
             if let Some(it) = self.items.get(idx) {
                 let id = it.request_id.clone();
@@ -2663,54 +2864,100 @@ impl NhLogsApp {
     /// LỆCH CÓ GHI: SPEC nhắm toast Windows gốc; viewport phụ chưa kiểm chứng
     /// được trong môi trường này nên V1 dùng chồng toast trong cửa sổ —
     /// click toast vẫn mở app + panel chi tiết của request đó.
-    fn render_toasts(&mut self, ctx: &egui::Context) {
+    /// v0.1.13 — TOAST LÀ CỬA SỔ RIÊNG, không còn nằm trong cửa sổ
+    /// chính. Chủ bắt lỗi tận gốc 2026-12-09 23:08: "toast nằm trong
+    /// cửa sổ chương trình thì toast làm gì" — đúng: toast trong cửa sổ
+    /// thì app đang ở tray/bị che là không thấy gì, mất hẳn ý nghĩa
+    /// thông báo. Nay toast là một viewport phụ: không trang trí,
+    /// always-on-top, không cướp focus (with_active(false)), neo góc
+    /// phải dưới của màn hình chính, tự hết hạn sau 10 giây. Bấm vào
+    /// thẻ = hiện cửa sổ chính (kể cả đang ở tray) + mở chi tiết; bấm
+    /// × = chỉ tắt thẻ đó.
+    fn render_toast_window(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.toasts
+            .retain(|c| now.duration_since(c.created) < Duration::from_secs(10));
         if self.toasts.is_empty() {
             return;
         }
+        let vp_id = egui::ViewportId::from_hash_of("nh_toast_window");
+        let w = 360.0f32;
+        let h = (self.toasts.len() as f32 * 98.0 + 10.0).min(520.0);
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        let pos = monitor.map(|m| {
+            egui::pos2((m.x - w - 12.0).max(0.0), (m.y - h - 52.0).max(0.0))
+        });
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("NH Logs — lỗi cuối")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_resizable(false)
+            .with_active(false)
+            .with_inner_size([w, h]);
+        if let Some(p) = pos {
+            builder = builder.with_position(p);
+        }
         let mut dismiss: Option<u64> = None;
+        let mut dismiss_only = false;
         let mut open_id: Option<String> = None;
-        egui::Area::new(egui::Id::new("toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_width(340.0);
-                for card in &self.toasts {
-                    let dark = ui.visuals().dark_mode;
-                    let resp = egui::Frame::none()
-                        .fill(if dark { Color32::from_rgb(0x2A, 0x12, 0x15) } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) })
-                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xDC, 0x26, 0x26)))
-                        .rounding(egui::Rounding::same(8.0))
-                        .inner_margin(egui::Margin::same(10.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Lỗi cuối mới").strong().size(12.0).color(Color32::from_rgb(0xDC, 0x26, 0x26)));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("×").clicked() {
-                                        dismiss = Some(card.id);
-                                    }
+        {
+            let toasts = &self.toasts;
+            ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+                egui::CentralPanel::default().show(vctx, |ui| {
+                    ui.set_width(340.0);
+                    for card in toasts {
+                        let dark = ui.visuals().dark_mode;
+                        let resp = egui::Frame::none()
+                            .fill(if dark { Color32::from_rgb(0x2A, 0x12, 0x15) } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) })
+                            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xDC, 0x26, 0x26)))
+                            .rounding(egui::Rounding::same(8.0))
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Lỗi cuối mới").strong().size(12.0).color(Color32::from_rgb(0xDC, 0x26, 0x26)));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            dismiss = Some(card.id);
+                                            dismiss_only = true;
+                                        }
+                                    });
                                 });
-                            });
-                            ui.label(RichText::new(card.title.as_str()).size(12.0));
-                            ui.label(RichText::new(card.body.as_str()).size(11.0).color(ui.visuals().weak_text_color()));
-                            if card.request_id.is_some() {
-                                ui.label(RichText::new("Nhấn để mở chi tiết").size(11.0).color(ui.visuals().weak_text_color()));
+                                ui.label(RichText::new(card.title.as_str()).size(12.0));
+                                ui.label(RichText::new(card.body.as_str()).size(11.0).color(ui.visuals().weak_text_color()));
+                                if card.request_id.is_some() {
+                                    ui.label(RichText::new("Nhấn để mở chi tiết").size(11.0).color(ui.visuals().weak_text_color()));
+                                }
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.clicked() && !dismiss_only {
+                            if let Some(rid) = &card.request_id {
+                                open_id = Some(rid.clone());
                             }
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        if let Some(rid) = &card.request_id {
-                            open_id = Some(rid.clone());
+                            dismiss = Some(card.id);
                         }
-                        dismiss = Some(card.id);
+                        ui.add_space(6.0);
                     }
-                    ui.add_space(6.0);
-                }
+                });
             });
+        }
+        if let Some(p) = pos {
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::OuterPosition(p));
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        }
         if let Some(id) = dismiss {
             self.toasts.retain(|c| c.id != id);
         }
         if let Some(rid) = open_id {
+            // Hiện cửa sổ chính (kể cả đang thu ở tray) rồi mở chi tiết.
+            crate::tray::show_main_window();
+            if self.offscreen_start {
+                self.offscreen_start = false;
+                if !self.mini_mode {
+                    self.restore_geometry_cmds(ctx);
+                }
+            }
+            self.window_hidden = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.open_detail(&rid);
         }
