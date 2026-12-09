@@ -26,6 +26,9 @@ pub enum TrayAction {
     TogglePause,
     OpenWebUi,
     Quit,
+    /// v0.1.10: subclass proc Win32 đã tự ẩn cửa sổ khi bắt WM_CLOSE —
+    /// action này chỉ để app đồng bộ cờ window_hidden.
+    HideToTray,
 }
 
 /// ID cố định của các mục menu tray — dùng chung cho create(), thread
@@ -119,6 +122,98 @@ mod imp {
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     const SW_HIDE: i32 = 0;
+
+    // ---- Chặn nút X ở mức Win32 (v0.1.10) ----
+    // Bằng chứng log v0.1.6 (chủ gửi 2026-12-09): bấm X trên cửa sổ
+    // chính KHÔNG có dòng close nào trong log — sự kiện đóng qua
+    // egui close_requested không tới được app trong phiên đó (cùng họ
+    // lỗi "lệnh qua egui không áp khi cần" như vụ Show). Bài học rút ra
+    // từ v0.1.6: việc sống còn của cửa sổ thì làm thẳng ở mức OS.
+    // SetWindowSubclass gắn một proc vào đúng HWND của app: gặp WM_CLOSE
+    // (nút X, Alt+F4, menu hệ thống, nút đóng trên taskbar preview —
+    // tất cả đều dồn về WM_CLOSE) thì SW_HIDE ngay tại chỗ rồi báo app
+    // qua kênh tray để đồng bộ state; KHÔNG chuyển WM_CLOSE xuống
+    // winit/egui nữa nên không đường nào nuốt được. Mọi message khác đi
+    // qua DefSubclassProc như bình thường. Thoát thật không qua WM_CLOSE
+    // (Quit của pump = process::exit, nút Thoát của app =
+    // ViewportCommand::Close + exit) nên không bị chặn nhầm.
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(
+            hwnd: isize,
+            proc: unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize,
+            uid: usize,
+            refdata: usize,
+        ) -> i32;
+        fn DefSubclassProc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    const WM_CLOSE: u32 = 0x0010;
+
+    static CLOSE_TX: Mutex<Option<Sender<TrayAction>>> = Mutex::new(None);
+    static CLOSE_CTX: Mutex<Option<CtxHandle>> = Mutex::new(None);
+
+    unsafe extern "system" fn close_subclass_proc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        _uid: usize,
+        _refdata: usize,
+    ) -> isize {
+        if msg == WM_CLOSE {
+            ShowWindow(hwnd, SW_HIDE);
+            crate::log::line("win32 subclass: WM_CLOSE -> hidden to tray");
+            if let Ok(slot) = CLOSE_TX.lock() {
+                if let Some(tx) = slot.as_ref() {
+                    let _ = tx.send(TrayAction::HideToTray);
+                }
+            }
+            if let Ok(slot) = CLOSE_CTX.lock() {
+                if let Some(handle) = slot.as_ref() {
+                    if let Ok(ctx_slot) = handle.lock() {
+                        if let Some(ctx) = ctx_slot.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    /// Tìm HWND cửa sổ chính (tiêu đề "NH Logs" + khớp PID), 0 nếu chưa có.
+    fn find_main_hwnd() -> isize {
+        let title: Vec<u16> = "NH Logs\0".encode_utf16().collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if hwnd == 0 {
+            return 0;
+        }
+        let mut pid: u32 = 0;
+        let me = unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            GetCurrentProcessId()
+        };
+        if pid == me { hwnd } else { 0 }
+    }
+
+    /// Gắn subclass chặn WM_CLOSE ngay khi HWND xuất hiện (cửa sổ được
+    /// tạo trước app factory nên thường thấy ngay vòng đầu).
+    fn install_close_subclass() {
+        std::thread::spawn(|| {
+            for _ in 0..500 {
+                let hwnd = find_main_hwnd();
+                if hwnd != 0 {
+                    let ok = unsafe { SetWindowSubclass(hwnd, close_subclass_proc, 1, 0) };
+                    crate::log::line(&format!("close subclass install: hwnd={hwnd} ok={ok}"));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            crate::log::line("close subclass install: window not found");
+        });
+    }
 
     /// Watcher chống chớp cửa sổ lúc khởi động ẩn (v0.1.9).
     /// Gốc rễ đã đọc từ source eframe 0.29.1: EpiIntegration::post_rendering
@@ -287,6 +382,16 @@ mod imp {
             base_url: String,
         ) {
             crate::log::line("tray pump start");
+            // v0.1.10: subclass chặn WM_CLOSE cần kênh báo về app + Context
+            // để đánh thức — lưu vào static trước khi tx/ctx_handle bị
+            // move vào thread pump, rồi cài subclass lên cửa sổ chính.
+            if let Ok(mut slot) = CLOSE_TX.lock() {
+                *slot = Some(tx.clone());
+            }
+            if let Ok(mut slot) = CLOSE_CTX.lock() {
+                *slot = Some(ctx_handle.clone());
+            }
+            install_close_subclass();
             std::thread::spawn(move || {
                 // v0.1.5 — pump TỰ THỰC THI các action không cần state của
                 // app, NGAY trong thread pump, không chờ egui update():

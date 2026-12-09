@@ -1115,6 +1115,10 @@ impl eframe::App for NhLogsApp {
         // Đóng cửa sổ = thu xuống tray CHỈ khi tray dựng thành công và
         // không phải đang thoát thật (SPEC §5). Tray hỏng/không có → đóng
         // là thoát như bình thường, không bao giờ nhốt người dùng.
+        // v0.1.10: đường CHÍNH là subclass Win32 chặn WM_CLOSE (tray.rs);
+        // handler egui này giữ làm dự phòng — trên Windows WM_CLOSE bị
+        // subclass nuốt trước nên close_requested thường không bao giờ
+        // bật nữa.
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1404,6 +1408,13 @@ impl NhLogsApp {
             }
             TrayAction::OpenWebUi => self.open_web_ui(),
             TrayAction::Quit => self.quit_app(ctx),
+            TrayAction::HideToTray => {
+                // Cửa sổ đã bị ẩn ở mức Win32 bởi subclass proc (tray.rs)
+                // ngay khi người dùng bấm X — ở đây chỉ đồng bộ trạng
+                // thái để vòng lặp khi ẩn (repaint 400ms + tray) chạy đúng.
+                self.window_hidden = true;
+                crate::log::line("window hidden (close -> tray, win32)");
+            }
         }
     }
 
