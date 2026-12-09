@@ -35,9 +35,14 @@ fn main() {
         cfg.base_url
     ));
     // Icon cửa sổ = logo nh-logs (src/icon.rs); giải mã fail thì chạy không icon.
+    // start_in_tray: tạo cửa sổ ẨN ngay từ đầu (with_visible(false)) —
+    // bản cũ hiện cửa sổ ở frame đầu rồi mới ẩn nên có chớp một nhịp
+    // (chủ phàn nàn 2026-12-09). Nếu tray dựng hỏng, app tự hiện lại cửa
+    // sổ ở frame đầu (xem app.rs) nên không kẹt ngoài tray.
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 860.0])
-        .with_title("NH Logs");
+        .with_title("NH Logs")
+        .with_visible(!cfg.start_in_tray);
     if let Some((rgba, width, height)) = icon::logo_rgba() {
         viewport = viewport.with_icon(eframe::egui::IconData {
             rgba,

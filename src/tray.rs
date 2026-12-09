@@ -94,6 +94,60 @@ mod imp {
         _tray: TrayIcon,
     }
 
+    // ---- Win32 FFI trực tiếp (v0.1.6) ----
+    // Bằng chứng log v0.1.5: ViewportCommand gửi từ thread pump KHÔNG
+    // hiện lại được cửa sổ — lệnh egui chỉ được áp khi có frame, mà
+    // viewport invisible thì không có frame nào chạy. ShowWindow qua
+    // user32 tác động thẳng ở mức OS, không qua egui/winit: cửa sổ hiện
+    // → winit nhận sự kiện hiển thị → frame chạy lại → update() rút nốt
+    // action trong kênh để đồng bộ state.
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    /// Tìm HWND cửa sổ chính theo tiêu đề "NH Logs" + khớp PID tiến trình
+    /// này (tránh đụng cửa sổ trùng tên của app khác), rồi hiện bằng
+    /// ShowWindow. Trả về true nếu đã gọi được ShowWindow đúng cửa sổ.
+    fn win32_show_main_window() -> bool {
+        let title: Vec<u16> = "NH Logs\0".encode_utf16().collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if hwnd == 0 {
+            crate::log::line("win32 show: FindWindow(NH Logs) = 0");
+            return false;
+        }
+        let mut pid: u32 = 0;
+        let me = unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            GetCurrentProcessId()
+        };
+        if pid != me {
+            crate::log::line(&format!(
+                "win32 show: hwnd pid {pid} != self {me} — bỏ qua"
+            ));
+            return false;
+        }
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, SW_RESTORE);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        crate::log::line(&format!("win32 show: ShowWindow OK hwnd={hwnd}"));
+        true
+    }
+
     /// Icon tray = logo nh-logs 256×256 (src/icon.rs — cùng bản raster với
     /// icon cửa sổ; Windows tự thu nhỏ cho khay hệ thống). Giải mã fail thì
     /// fallback vòng tròn accent #2563EB vẽ tay như bản đầu.
@@ -197,6 +251,10 @@ mod imp {
                 // - TogglePause: chỉ chuyển kênh (cần state app; áp dụng
                 //   khi cửa sổ hiện — không khẩn cấp lúc đang ẩn).
                 let show_window = |src: &str| {
+                    // Đường chính v0.1.6: Win32 ShowWindow thẳng ở mức OS.
+                    let _ = win32_show_main_window();
+                    // Đường phụ: lệnh egui (áp dụng khi frame chạy lại sau
+                    // khi cửa sổ đã hiện nhờ Win32 — đồng bộ state winit).
                     if let Ok(slot) = ctx_handle.lock() {
                         if let Some(ctx) = slot.as_ref() {
                             use eframe::egui::ViewportCommand;

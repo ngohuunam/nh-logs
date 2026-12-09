@@ -981,11 +981,20 @@ impl eframe::App for NhLogsApp {
                 "dark" => egui::ThemePreference::Dark,
                 _ => egui::ThemePreference::System,
             });
-            if self.cfg.start_in_tray && self.tray.is_some() && !self.started_hidden {
+            if self.cfg.start_in_tray && !self.started_hidden {
                 self.started_hidden = true;
-                self.window_hidden = true;
-                crate::log::line("window hidden (start_in_tray)");
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                if self.tray.is_some() {
+                    // cửa sổ đã tạo ẩn sẵn từ main.rs (with_visible(false))
+                    // nên chỉ cần ghi trạng thái, không còn chớp frame đầu.
+                    self.window_hidden = true;
+                    crate::log::line("window hidden (start_in_tray)");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else {
+                    // start_in_tray nhưng tray dựng hỏng: cửa sổ đang ẩn
+                    // theo builder — hiện lại ngay, không kẹt người dùng.
+                    crate::log::line("start_in_tray but NO tray -> show window");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                }
             }
         }
         // Đóng cửa sổ = thu xuống tray CHỈ khi tray dựng thành công và

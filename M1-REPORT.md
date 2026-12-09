@@ -418,3 +418,13 @@ trúc", không vá triệu chứng.
   - TogglePause → vẫn qua kênh (cần state app; áp dụng khi cửa sổ hiện lại).
   - Đường poll_direct trong update() giữ nguyên làm dự phòng cho lúc cửa sổ đang hiện.
 - Kiểm chứng tại VM: cargo test --release 62/62 PASS; self-test stub OK; cargo check windows-gnu PASS. Runtime Windows vẫn cần chủ chạy thật — log v0.1.5 sẽ có thêm dòng `pump quit -> process::exit(0)` / `pump menu: viewport show cmds sent` xác nhận đường mới.
+
+### 17.1 Phát hành v0.1.5 (2026-12-09)
+- **Đã phát hành:** đợt sửa §17 ra mắt ở bản **v0.1.5** — https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.5 (asset 3.977.216 byte, CI windows-latest xanh từ tag v0.1.5, commit ed85c5c0). Chờ chủ chạy thật xác nhận tray; log v0.1.5 phải có dòng `pump menu: viewport show cmds sent` / `pump quit -> process::exit(0)`.
+
+## 18. v0.1.6 — Show phải đi qua Win32, và sửa chớp cửa sổ lúc khởi động (2026-12-09)
+- Log v0.1.5 chủ gửi: Quit chạy đúng (`pump quit -> process::exit(0)`), nhưng Show vẫn không hiện cửa sổ dù pump đã gửi ViewportCommand (`viewport show cmds sent` có, cửa sổ không lên, update() không chạy). Kết luận: **lệnh viewport của egui chỉ được áp khi có frame — mà viewport invisible thì không frame nào chạy, kể cả để áp lệnh Visible(true)**. Đường egui tự cứu chính nó là ngõ cụt.
+- Sửa v0.1.6:
+  1. **Hiện cửa sổ bằng Win32 trực tiếp** (FFI user32, không thêm crate): pump tìm HWND theo tiêu đề "NH Logs" + khớp PID tiến trình, gọi ShowWindow(SW_SHOW/SW_RESTORE) + BringWindowToTop + SetForegroundWindow ở mức OS — không qua egui/winit. Cửa sổ hiện → winit có sự kiện → frame chạy lại → update() rút action trong kênh đồng bộ state. Lệnh egui giữ làm đường phụ. Log mới: `win32 show: ShowWindow OK hwnd=...` (hoặc dòng lỗi FindWindow/pid để chẩn đoán tiếp).
+  2. **Hết chớp cửa sổ khi start_in_tray**: main.rs tạo viewport với `with_visible(!cfg.start_in_tray)` — ẩn ngay từ lúc tạo, không còn hiện 1 frame rồi mới ẩn. Nếu tray dựng hỏng, frame đầu tự hiện lại cửa sổ (không kẹt ngoài tray không lối vào).
+- Kiểm chứng tại VM: cargo test --release 62/62 PASS; self-test stub OK; cargo check windows-gnu 0 lỗi. Runtime Windows: chờ chủ chạy v0.1.6.
