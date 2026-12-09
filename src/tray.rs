@@ -47,6 +47,36 @@ pub fn action_for_id(id: &str) -> Option<TrayAction> {
     }
 }
 
+/// Mở URL bằng trình duyệt mặc định — dùng chung cho menu tray (thread
+/// pump tự mở, không chờ egui update) và nút trong app (app.rs).
+pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Không mở được trình duyệt (rundll32): {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Không mở được trình duyệt (open): {e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Không mở được trình duyệt (xdg-open): {e}"))
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::TrayAction;
@@ -142,37 +172,90 @@ mod imp {
         /// dịch thành TrayAction → mpsc → request_repaint đánh thức app.
         /// Chạy tới khi app đóng kênh (tiến trình sắp thoát). Double-click
         /// icon = Show.
-        pub fn spawn_event_pump(&self, tx: Sender<TrayAction>, ctx_handle: CtxHandle) {
+        pub fn spawn_event_pump(
+            &self,
+            tx: Sender<TrayAction>,
+            ctx_handle: CtxHandle,
+            base_url: String,
+        ) {
             crate::log::line("tray pump start");
-            std::thread::spawn(move || loop {
-                let mut acted = false;
-                match MenuEvent::receiver().recv_timeout(Duration::from_millis(200)) {
-                    Ok(ev) => {
-                        let id = ev.id().0.clone();
-                        crate::log::line(&format!("pump menu event id={id}"));
-                        if let Some(a) = super::action_for_id(&id) {
-                            acted = true;
-                            if tx.send(a).is_err() {
-                                crate::log::line("pump stop: app channel closed");
-                                return; // app đã đi — pump tự kết thúc
-                            }
-                        }
-                    }
-                    Err(_) => {} // timeout / disconnected: quay lại vòng lặp
-                }
-                while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                    if let TrayIconEvent::DoubleClick { .. } = ev {
-                        crate::log::line("pump tray double-click");
-                        acted = true;
-                        if tx.send(TrayAction::Show).is_err() {
+            std::thread::spawn(move || {
+                // v0.1.5 — pump TỰ THỰC THI các action không cần state của
+                // app, NGAY trong thread pump, không chờ egui update():
+                // bằng chứng log v0.1.4 cho thấy khi cửa sổ ẩn, update()
+                // không chạy lại dù request_repaint/request_repaint_after
+                // (eframe không lên frame cho viewport đang invisible) —
+                // mọi action gửi qua kênh đều kẹt. Cụ thể:
+                // - Quit: process::exit(0) tại chỗ.
+                // - Show/OnlyErrors/double-click: gửi thẳng
+                //   ViewportCommand (Visible/Minimized/Focus) qua Context
+                //   (Context là Send+Sync, send_viewport_cmd an toàn từ
+                //   thread khác) + vẫn chuyển action qua kênh để update()
+                //   áp state khi cửa sổ hiện lại.
+                // - OpenWebUi: mở trình duyệt tại chỗ (không chuyển kênh —
+                //   tránh app mở lần hai khi update() chạy lại).
+                // - TogglePause: chỉ chuyển kênh (cần state app; áp dụng
+                //   khi cửa sổ hiện — không khẩn cấp lúc đang ẩn).
+                let show_window = |src: &str| {
+                    if let Ok(slot) = ctx_handle.lock() {
+                        if let Some(ctx) = slot.as_ref() {
+                            use eframe::egui::ViewportCommand;
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                            ctx.send_viewport_cmd(ViewportCommand::Focus);
+                            ctx.request_repaint();
+                            crate::log::line(&format!("pump {src}: viewport show cmds sent"));
                             return;
                         }
                     }
-                }
-                if acted {
-                    if let Ok(slot) = ctx_handle.lock() {
-                        if let Some(ctx) = slot.as_ref() {
-                            ctx.request_repaint();
+                    crate::log::line(&format!("pump {src}: ctx not ready, channel only"));
+                };
+                loop {
+                    match MenuEvent::receiver().recv_timeout(Duration::from_millis(200)) {
+                        Ok(ev) => {
+                            let id = ev.id().0.clone();
+                            crate::log::line(&format!("pump menu event id={id}"));
+                            match super::action_for_id(&id) {
+                                Some(TrayAction::Quit) => {
+                                    crate::log::line("pump quit -> process::exit(0)");
+                                    std::process::exit(0);
+                                }
+                                Some(a @ (TrayAction::Show | TrayAction::OnlyErrors)) => {
+                                    show_window("menu");
+                                    if tx.send(a).is_err() {
+                                        return;
+                                    }
+                                }
+                                Some(TrayAction::OpenWebUi) => {
+                                    match super::open_url(&base_url) {
+                                        Ok(()) => crate::log::line("pump open web ui OK"),
+                                        Err(e) => crate::log::line(&format!(
+                                            "pump open web ui FAIL: {e}"
+                                        )),
+                                    }
+                                }
+                                Some(a) => {
+                                    if tx.send(a).is_err() {
+                                        return;
+                                    }
+                                    if let Ok(slot) = ctx_handle.lock() {
+                                        if let Some(ctx) = slot.as_ref() {
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(_) => {} // timeout / disconnected: quay lại vòng lặp
+                    }
+                    while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                        if let TrayIconEvent::DoubleClick { .. } = ev {
+                            crate::log::line("pump tray double-click");
+                            show_window("double-click");
+                            if tx.send(TrayAction::Show).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -223,7 +306,13 @@ mod imp {
         pub fn set_tooltip(&mut self, _text: &str) {}
         /// Không có tray ngoài Windows → không có pump (app cũng chỉ gọi
         /// hàm này khi create() trả Some).
-        pub fn spawn_event_pump(&self, _tx: Sender<TrayAction>, _ctx_handle: CtxHandle) {}
+        pub fn spawn_event_pump(
+            &self,
+            _tx: Sender<TrayAction>,
+            _ctx_handle: CtxHandle,
+            _base_url: String,
+        ) {
+        }
     }
 
     pub fn poll_direct() -> Vec<TrayAction> {

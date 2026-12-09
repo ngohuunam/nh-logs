@@ -238,31 +238,7 @@ fn head_truncate(s: &str, max_chars: usize) -> String {
 /// Web UI" không thấy gì (v0.1.2). Nay dùng `rundll32 url.dll,
 /// FileProtocolHandler <url>` — đường mở URL chuẩn không cần console.
 fn open_browser(url: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        std::process::Command::new("rundll32")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Không mở được trình duyệt (rundll32): {e}"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Không mở được trình duyệt (open): {e}"))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Không mở được trình duyệt (xdg-open): {e}"))
-    }
+    crate::tray::open_url(url)
 }
 
 impl NhLogsApp {
@@ -347,7 +323,7 @@ impl NhLogsApp {
         // ngay khi cửa sổ ẩn). Không tray → đóng cửa sổ là thoát bình thường.
         if let Some(handle) = &app.tray {
             let (atx, arx) = std::sync::mpsc::channel::<TrayAction>();
-            handle.spawn_event_pump(atx, app.ctx_handle.clone());
+            handle.spawn_event_pump(atx, app.ctx_handle.clone(), app.cfg.base_url.clone());
             app.tray_rx = Some(arx);
         }
         app.start_load();

@@ -405,3 +405,16 @@ trúc", không vá triệu chứng.
   4. **Log chẩn đoán** src/log.rs → %APPDATA%\nh-logs\nh-logs.log: ghi start + version, tray create OK/FAIL, pump start, từng menu event thô (id) ở cả 2 đường, từng tray action được xử lý, hide/show/quit. Mở Cấu hình thấy dòng phiên bản + đường dẫn log để đối chiếu bản đang chạy.
   5. Gọn tray.rs: ID menu thành hằng dùng chung (action_for_id), bỏ lưu id trùng trong TrayHandle.
 - Kiểm chứng tại VM: cargo test --release 62/62 PASS; self-test stub OK (gồm SSE reconnect); cargo check --target x86_64-pc-windows-gnu PASS. Runtime tray Windows vẫn NOT_VERIFIED cho tới khi chủ chạy v0.1.4 — lần này nếu còn lỗi, file nh-logs.log sẽ cho biết sự kiện có tới app hay không (phân biệt lỗi phân phối sự kiện của tray-icon/winit với lỗi xử lý của app).
+
+### 16.1 Phát hành v0.1.4 (2026-12-09)
+- **Đã phát hành:** đợt sửa §16 ra mắt ở bản **v0.1.4** — https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.4 (CI windows-latest xanh lượt đầu từ tag v0.1.4, commit 7ac8871c). Chờ chủ chạy thật: nếu tray vẫn lỗi, file %APPDATA%\nh-logs\nh-logs.log là bằng chứng để sửa tiếp đúng khâu.
+
+## 17. v0.1.5 — gốc rễ tray chết ĐÃ XÁC ĐỊNH bằng log v0.1.4 (2026-12-09)
+- Log chủ gửi (chạy v0.1.4, start_in_tray): `tray create OK`, `tray pump start`, `window hidden (start_in_tray)`, rồi **pump nhận đủ `menu event id=show` (1796782103.789) và `id=quit` (1796782111.524)** — nhưng KHÔNG có dòng `tray action`/`window shown`/`quit_app` nào: **egui update() không bao giờ chạy lại sau khi cửa sổ ẩn**, dù pump gọi request_repaint và update() có hẹn request_repaint_after 400ms. Kết luận: eframe 0.29 không lên frame cho viewport đang invisible → mọi kiến trúc "gửi action qua kênh chờ update() xử lý" đều chết khi ẩn. Khâu hỏng KHÔNG nằm ở tray-icon (sự kiện tới app đầy đủ) mà ở vòng frame của eframe khi ẩn.
+- Sửa v0.1.5 — **thread pump TỰ THỰC THI** các action không cần state app, tại chỗ, không qua update():
+  - Quit → log + `process::exit(0)` ngay trong pump.
+  - Show/OnlyErrors/double-click → gửi thẳng ViewportCommand Visible(true)/Minimized(false)/Focus qua egui Context từ thread pump (Context Send+Sync) + vẫn chuyển kênh để update() áp state (cờ hidden, lọc lỗi) khi cửa sổ hiện lại.
+  - OpenWebUi → pump tự mở trình duyệt (open_url chuyển về tray.rs dùng chung với app), không chuyển kênh để tránh mở 2 lần.
+  - TogglePause → vẫn qua kênh (cần state app; áp dụng khi cửa sổ hiện lại).
+  - Đường poll_direct trong update() giữ nguyên làm dự phòng cho lúc cửa sổ đang hiện.
+- Kiểm chứng tại VM: cargo test --release 62/62 PASS; self-test stub OK; cargo check windows-gnu PASS. Runtime Windows vẫn cần chủ chạy thật — log v0.1.5 sẽ có thêm dòng `pump quit -> process::exit(0)` / `pump menu: viewport show cmds sent` xác nhận đường mới.
