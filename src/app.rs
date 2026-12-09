@@ -1345,9 +1345,6 @@ impl eframe::App for NhLogsApp {
                     self.start_load();
                 }
             }
-            if self.exporting {
-                ui.label("Đang xuất file…");
-            }
             if let Some(note) = &self.export_note {
                 ui.label(RichText::new(note.as_str()).size(11.0).color(ui.visuals().weak_text_color()));
             }
@@ -1360,9 +1357,6 @@ impl eframe::App for NhLogsApp {
                         }
                         return;
                     }
-                    if self.loading {
-                        ui.label("Đang tải lại…");
-                    }
                     self.render_table(ui);
                 }
                 ViewMode::Turns => {
@@ -1372,9 +1366,6 @@ impl eframe::App for NhLogsApp {
                             self.reset_filters();
                         }
                         return;
-                    }
-                    if self.loading {
-                        ui.label("Đang tải lại…");
                     }
                     self.render_turns(ui);
                 }
@@ -1871,6 +1862,20 @@ impl NhLogsApp {
                         self.page = 1;
                         self.start_load();
                     }
+                }
+                // v0.1.12: chỉ báo tải lại nằm Ở ĐÂY — thanh dưới cùng là
+                // một hàng ngang cố định, thêm chữ vào cuối hàng không
+                // làm đổi chiều cao thanh nên bảng phía trên đứng yên
+                // tuyệt đối. Trước đây nhãn "Đang tải lại…" nằm trong
+                // luồng phía trên bảng: mỗi record mới qua SSE là bảng
+                // bị đẩy xuống một dòng rồi bật lại — chớp liên tục
+                // (chủ phàn nàn 2026-12-09 22:05).
+                if self.loading {
+                    ui.separator();
+                    ui.label("Đang tải lại…");
+                } else if self.exporting {
+                    ui.separator();
+                    ui.label("Đang xuất file…");
                 }
             });
         });
