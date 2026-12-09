@@ -109,6 +109,7 @@ mod imp {
         fn BringWindowToTop(hwnd: isize) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
         fn IsIconic(hwnd: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -117,6 +118,52 @@ mod imp {
 
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+    const SW_HIDE: i32 = 0;
+
+    /// Watcher chống chớp cửa sổ lúc khởi động ẩn (v0.1.9).
+    /// Gốc rễ đã đọc từ source eframe 0.29.1: EpiIntegration::post_rendering
+    /// gọi window.set_visible(true) VÔ ĐIỀU KIỆN sau frame đầu tiên — nó
+    /// phớt lờ with_visible(false) của builder. Lệnh Visible(false) của
+    /// app chỉ được áp SAU nhịp đó nên cửa sổ luôn lóe đúng 1 frame đã vẽ
+    /// rồi mới ẩn (chủ phàn nàn ở v0.1.6, v0.1.8). Không sửa được từ phía
+    /// egui, nên một thread riêng canh HWND trong ~6 giây đầu, thấy cửa sổ
+    /// visible là SW_HIDE ngay (chu kỳ 5ms — thường kịp trước nhịp
+    /// composite của DWM nên không frame nào kịp lên màn hình).
+    pub fn spawn_startup_hide_watcher() {
+        std::thread::spawn(|| {
+            let start = std::time::Instant::now();
+            let title: Vec<u16> = "NH Logs\0".encode_utf16().collect();
+            let mut hidden_at: Option<std::time::Instant> = None;
+            while start.elapsed() < Duration::from_secs(6) {
+                let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+                if hwnd != 0 {
+                    let mut pid: u32 = 0;
+                    let me = unsafe {
+                        GetWindowThreadProcessId(hwnd, &mut pid);
+                        GetCurrentProcessId()
+                    };
+                    if pid == me && unsafe { IsWindowVisible(hwnd) } != 0 {
+                        unsafe { ShowWindow(hwnd, SW_HIDE) };
+                        if hidden_at.is_none() {
+                            crate::log::line(&format!(
+                                "startup watcher: hid window after {}ms",
+                                start.elapsed().as_millis()
+                            ));
+                        }
+                        hidden_at = Some(std::time::Instant::now());
+                    }
+                }
+                // Đã giấu được và yên 1.5s -> xong việc.
+                if let Some(h) = hidden_at {
+                    if h.elapsed() > Duration::from_millis(1500) {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            crate::log::line("startup watcher: done");
+        });
+    }
 
     /// Tìm HWND cửa sổ chính theo tiêu đề "NH Logs" + khớp PID tiến trình
     /// này (tránh đụng cửa sổ trùng tên của app khác), rồi hiện bằng
@@ -391,6 +438,8 @@ mod imp {
     pub fn poll_direct() -> Vec<TrayAction> {
         Vec::new()
     }
+
+    pub fn spawn_startup_hide_watcher() {}
 }
 
-pub use imp::{create, poll_direct, TrayHandle};
+pub use imp::{create, poll_direct, spawn_startup_hide_watcher, TrayHandle};

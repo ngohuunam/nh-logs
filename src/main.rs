@@ -35,14 +35,28 @@ fn main() {
         cfg.base_url
     ));
     // Icon cửa sổ = logo nh-logs (src/icon.rs); giải mã fail thì chạy không icon.
-    // start_in_tray: tạo cửa sổ ẨN ngay từ đầu (with_visible(false)) —
-    // bản cũ hiện cửa sổ ở frame đầu rồi mới ẩn nên có chớp một nhịp
-    // (chủ phàn nàn 2026-12-09). Nếu tray dựng hỏng, app tự hiện lại cửa
-    // sổ ở frame đầu (xem app.rs) nên không kẹt ngoài tray.
+    // start_in_tray: with_visible(false) KHÔNG đủ để hết chớp — eframe
+    // 0.29.1 tự set_visible(true) vô điều kiện sau frame đầu (đọc source
+    // epi_integration::post_rendering, v0.1.9). Watcher Win32 trong
+    // tray.rs canh và SW_HIDE ngay khi cửa sổ lóe lên; app vẫn gửi
+    // Visible(false) ở frame đầu như đường chính thức. Nếu tray dựng
+    // hỏng, app tự hiện lại cửa sổ ở frame đầu (xem app.rs).
+    // Hình học cửa sổ: khôi phục vị trí/kích thước đã nhớ trong config
+    // (v0.1.9 — chủ phàn nàn mỗi lần mở phải sắp xếp lại).
+    let (win_w, win_h) = match (cfg.win_w, cfg.win_h) {
+        (Some(w), Some(h)) if w >= 800.0 && h >= 500.0 => (w, h),
+        _ => (1440.0, 860.0),
+    };
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1440.0, 860.0])
+        .with_inner_size([win_w, win_h])
         .with_title("NH Logs")
         .with_visible(!cfg.start_in_tray);
+    if let (Some(x), Some(y)) = (cfg.win_x, cfg.win_y) {
+        viewport = viewport.with_position([x, y]);
+    }
+    if cfg.start_in_tray {
+        crate::tray::spawn_startup_hide_watcher();
+    }
     if let Some((rgba, width, height)) = icon::logo_rgba() {
         viewport = viewport.with_icon(eframe::egui::IconData {
             rgba,

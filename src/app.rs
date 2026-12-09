@@ -200,6 +200,9 @@ pub struct NhLogsApp {
     // cửa sổ đang ẩn xuống tray — khi ẩn, update() tự hẹn repaint 400ms
     // để còn rút sự kiện tray (v0.1.4, xem update()).
     window_hidden: bool,
+    /// v0.1.9: đồng bộ state cần nhớ (bộ lọc/LIVE/hình học) xuống config.
+    state_dirty: bool,
+    last_state_save: Instant,
     // kênh
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -256,20 +259,31 @@ impl NhLogsApp {
             "1h".to_string()
         };
         let page_size = cfg.page_size;
+        // v0.1.9: khôi phục bộ lọc + LIVE đã nhớ trong config — mở app là
+        // thấy đúng trạng thái lần trước, không cấu hình lại từ đầu.
+        let saved_outcome = cfg.outcome.clone();
+        let saved_leg_id = cfg.leg_id.clone();
+        let saved_cache_status = cfg.cache_status.clone();
+        let saved_request_type = cfg.request_type.clone();
+        let saved_client_id = cfg.client_id.clone();
+        let saved_error_class = cfg.error_class.clone();
+        let saved_tag_filter = cfg.tag_filter.clone();
+        let saved_triage = cfg.triage;
+        let saved_live_on = cfg.live_on;
         let tray = crate::tray::create("NH Logs — đang kết nối…");
         let mut app = Self {
             cfg,
             mode,
             q: String::new(),
-            outcome: String::new(),
-            leg_id: String::new(),
-            cache_status: String::new(),
-            request_type: String::new(),
-            client_id: String::new(),
-            error_class: String::new(),
-            tag_filter: String::new(),
+            outcome: saved_outcome,
+            leg_id: saved_leg_id,
+            cache_status: saved_cache_status,
+            request_type: saved_request_type,
+            client_id: saved_client_id,
+            error_class: saved_error_class,
+            tag_filter: saved_tag_filter,
             since_preset,
-            triage: [false; 7],
+            triage: saved_triage,
             facets: None,
             page: 1,
             page_size,
@@ -292,7 +306,7 @@ impl NhLogsApp {
             all_tags: Vec::new(),
             export_note: None,
             exporting: false,
-            live_on: true,
+            live_on: saved_live_on,
             paused: false,
             sse_state: ConnState::Reconnecting,
             sse_routing_version: None,
@@ -313,6 +327,8 @@ impl NhLogsApp {
             theme_applied: false,
             started_hidden: false,
             window_hidden: false,
+            state_dirty: false,
+            last_state_save: Instant::now(),
             tx,
             rx,
             ctx_handle: Arc::new(Mutex::new(None)),
@@ -844,12 +860,12 @@ fn variant_colors(v: BadgeVariant, dark: bool) -> (Color32, Color32) {
 /// Chiều cao badge cố định — LUÔN lọt trong hàng 25px, không bao giờ đè
 /// lên hàng trên/dưới (v0.1.7: bản cũ dùng Frame + Label, nhãn dài bị
 /// wrap 2 dòng làm badge phình cao hơn hàng, tràn sơn cả 2 phía).
-pub const BADGE_H: f32 = 17.0;
+pub const BADGE_H: f32 = 19.0;
 
 /// Vẽ badge bằng painter với kích thước đo trước: cao đúng BADGE_H,
 /// rộng = chữ + 12px đệm. Không wrap, không tràn.
 fn badge_paint(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32, title: &str) {
-    let font = egui::FontId::proportional(11.0);
+    let font = egui::FontId::proportional(12.0);
     let text_w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), fg).size().x);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(text_w + 12.0, BADGE_H), egui::Sense::hover());
     let painter = ui.painter();
@@ -864,7 +880,7 @@ fn badge_paint(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32, title: 
 /// Dùng cho bảng vẽ tay (render_table) — badge nằm đúng tọa độ lưới,
 /// không qua layout.
 fn badge_paint_at(painter: &egui::Painter, ui: &egui::Ui, left_center: egui::Pos2, label: &str, bg: Color32, fg: Color32) -> f32 {
-    let font = egui::FontId::proportional(11.0);
+    let font = egui::FontId::proportional(12.0);
     let w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), fg).size().x) + 12.0;
     let rect = egui::Rect::from_min_size(
         egui::pos2(left_center.x, left_center.y - BADGE_H / 2.0),
@@ -878,7 +894,7 @@ fn badge_paint_at(painter: &egui::Painter, ui: &egui::Ui, left_center: egui::Pos
 /// Bề rộng badge sẽ chiếm (để cột Đường đi chừa chỗ theo số đo thật,
 /// không ước lượng mò như bản cũ).
 fn badge_width(ui: &egui::Ui, label: &str) -> f32 {
-    let font = egui::FontId::proportional(11.0);
+    let font = egui::FontId::proportional(12.0);
     ui.fonts(|f| f.layout_no_wrap(label.to_string(), font, Color32::BLACK).size().x) + 12.0
 }
 
@@ -1011,7 +1027,58 @@ fn full_error_text(item: &LogRequestItem) -> String {
     lines.join("\n")
 }
 
+impl NhLogsApp {
+    /// v0.1.9 — đồng bộ state cần nhớ xuống cfg + ghi file (gộp, tối đa
+    /// 1 lần / 2 giây): bộ lọc nâng cao, outcome (gồm "Chỉ lỗi"), triage,
+    /// LIVE và hình học cửa sổ. So sánh snapshot mỗi frame rẻ hơn gắn
+    /// save vào từng handler và không sót đường thay đổi nào (kể cả hành
+    /// động từ tray). reset_filters cũng đi qua đường này nên trạng thái
+    /// sau reset được nhớ như mọi thay đổi khác.
+    fn sync_persisted_state(&mut self, ctx: &egui::Context) {
+        {
+            let c = &mut self.cfg;
+            if c.outcome != self.outcome { c.outcome = self.outcome.clone(); self.state_dirty = true; }
+            if c.leg_id != self.leg_id { c.leg_id = self.leg_id.clone(); self.state_dirty = true; }
+            if c.cache_status != self.cache_status { c.cache_status = self.cache_status.clone(); self.state_dirty = true; }
+            if c.request_type != self.request_type { c.request_type = self.request_type.clone(); self.state_dirty = true; }
+            if c.client_id != self.client_id { c.client_id = self.client_id.clone(); self.state_dirty = true; }
+            if c.error_class != self.error_class { c.error_class = self.error_class.clone(); self.state_dirty = true; }
+            if c.tag_filter != self.tag_filter { c.tag_filter = self.tag_filter.clone(); self.state_dirty = true; }
+            if c.triage != self.triage { c.triage = self.triage; self.state_dirty = true; }
+            if c.live_on != self.live_on { c.live_on = self.live_on; self.state_dirty = true; }
+        }
+        let (pos, size) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect.map(|r| r.min), v.inner_rect.map(|r| r.size()))
+        });
+        if let (Some(p), Some(s)) = (pos, size) {
+            if s.x >= 800.0 && s.y >= 500.0 {
+                let c = &mut self.cfg;
+                let upd = |old: Option<f32>, new: f32| old.map(|o| (o - new).abs() > 1.0).unwrap_or(true);
+                if upd(c.win_x, p.x) || upd(c.win_y, p.y) || upd(c.win_w, s.x) || upd(c.win_h, s.y) {
+                    c.win_x = Some(p.x);
+                    c.win_y = Some(p.y);
+                    c.win_w = Some(s.x);
+                    c.win_h = Some(s.y);
+                    self.state_dirty = true;
+                }
+            }
+        }
+        if self.state_dirty && self.last_state_save.elapsed() >= Duration::from_secs(2) {
+            let _ = crate::config::save(&self.cfg);
+            self.state_dirty = false;
+            self.last_state_save = Instant::now();
+        }
+    }
+}
+
 impl eframe::App for NhLogsApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Ghi nốt state trước khi thoát (đường thoát bình thường; đường
+        // Quit từ tray đi qua process::exit nên trông vào bản ghi gộp 2s).
+        let _ = crate::config::save(&self.cfg);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // gắn Context vào handle để thread nền đánh thức UI khi có dữ liệu
         {
@@ -1020,6 +1087,7 @@ impl eframe::App for NhLogsApp {
                 *slot = Some(ctx.clone());
             }
         }
+        self.sync_persisted_state(ctx);
         // theme: áp 1 lần ở frame đầu (auto/light/dark — SPEC §10/D7)
         if !self.theme_applied {
             self.theme_applied = true;
@@ -1796,7 +1864,10 @@ impl NhLogsApp {
         // — badge lỗi thành một cột con thẳng hàng ở mọi hàng.
         let avail = ui.available_width();
         // [thời gian, loại, client, model, giao thức, tokens, độ trễ, chi phí, tags]
-        let fixed = [124.0f32, 94.0, 106.0, 130.0, 62.0, 262.0, 62.0, 58.0, 84.0];
+        // v0.1.9: cột Giao thức nới 62 -> 86 (badge "RESP→OAI" bị clip ở
+        // bản cũ — chủ khoanh đỏ), Model/Tokens nới theo cỡ chữ 12 mới;
+        // phần nới lấy từ cột Đường đi flex nên tổng không đổi.
+        let fixed = [130.0f32, 104.0, 118.0, 172.0, 86.0, 292.0, 66.0, 66.0, 84.0];
         let fixed_sum: f32 = fixed.iter().sum();
         let path_w = (avail - fixed_sum).max(190.0);
         let widths = [
@@ -1809,7 +1880,7 @@ impl NhLogsApp {
         const PAD: f32 = 6.0;
         // Vùng badge cố định trong ô Đường đi: đủ cho badge lỗi dài nhất
         // ("Client ngắt (499)") + badge drift ("⚠ Wire (n)") + khoảng hở.
-        const BADGE_ZONE: f32 = 208.0;
+        const BADGE_ZONE: f32 = 232.0;
         let total_w: f32 = widths.iter().sum::<f32>().max(avail);
         let mut xs = [0.0f32; 11];
         for i in 0..10 {
@@ -1823,11 +1894,13 @@ impl NhLogsApp {
             let total_h = HEADER_H + 1.0 + self.items.len() as f32 * (ROW_H + 1.0);
             let (area, _) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::hover());
             let painter = ui.painter_at(area);
-            let font_head = egui::FontId::proportional(11.0);
+            // v0.1.9: MỘT cỡ chữ 12 cho toàn bảng (header, mọi cột, badge)
+            // — chủ phàn nàn "chữ to chữ bé" giữa các cột ở bản cũ.
+            let font_head = egui::FontId::proportional(12.0);
             let font_cell = egui::FontId::proportional(12.0);
-            let font_small = egui::FontId::proportional(11.0);
-            let font_mono = egui::FontId::monospace(11.5);
-            let font_mono_s = egui::FontId::monospace(11.0);
+            let font_small = egui::FontId::proportional(12.0);
+            let font_mono = egui::FontId::monospace(12.0);
+            let font_mono_s = egui::FontId::monospace(12.0);
             let left = |cell: &egui::Rect| egui::pos2(cell.min.x + PAD, cell.center().y);
             let right = |cell: &egui::Rect| egui::pos2(cell.max.x - PAD, cell.center().y);
             let cell_of = |row: &egui::Rect, i: usize| {
@@ -2044,14 +2117,14 @@ impl NhLogsApp {
                         if ui.small_button(if expanded { "Thu gọn" } else { "Mở rộng" }).clicked() {
                             toggle = Some(turn.clone());
                         }
-                        ui.label(RichText::new(format::format_time_line(turn.started_at)).monospace().size(11.5));
+                        ui.label(RichText::new(format::format_time_line(turn.started_at)).monospace().size(12.0));
                         let full: &str = if turn.client_label.is_empty() { &turn.client_id } else { &turn.client_label };
                         badge_ui(ui, &format::truncate_middle(full, 16, 7, 5), BadgeVariant::Info, full);
                         ui.label(RichText::new(format!(
                             "{} · session {}",
                             format::truncate_middle(&turn.turn_id, 18, 10, 6),
                             format::truncate_middle(&turn.session_id, 16, 7, 5)
-                        )).monospace().size(11.0))
+                        )).monospace().size(12.0))
                             .on_hover_text(format!("turn {} · session {}", turn.turn_id, turn.session_id));
                         ui.label(format!("{} request", format::format_number(turn.request_count)));
                         for rt in &turn.request_types {
@@ -2066,7 +2139,7 @@ impl NhLogsApp {
                             format::format_tokens(turn.output_tokens),
                             format::format_tokens(turn.cached_tokens),
                             format::format_pct(turn_pct, 0)
-                        )).size(11.0));
+                        )).size(12.0));
                         ui.label(format::format_vnd(turn.cost_vnd));
                         if let Some(lat) = turn.latency_ms {
                             ui.label(format::format_duration_ms(lat));
@@ -2092,20 +2165,20 @@ impl NhLogsApp {
                             cache_txt,
                             format::format_number(turn.output_tokens),
                             format::format_vnd(turn.cost_vnd)
-                        )).size(11.0).color(ui.visuals().weak_text_color()));
+                        )).size(12.0).color(ui.visuals().weak_text_color()));
                         if let Some(entry) = self.turn_children.get(&key) {
                             for child in &entry.items {
                                 let cfe = child.outcome_category == "final_error";
                                 ui.horizontal(|ui| {
                                     ui.add_space(24.0);
                                     let (ct, _) = format::format_time_parts(child.timestamp);
-                                    ui.label(RichText::new(ct).size(11.0));
+                                    ui.label(RichText::new(ct).size(12.0));
                                     let hops = badge::parse_hops(&child.path_summary, cfe);
-                                    ui.label(RichText::new(badge::path_display(&hops)).size(11.0));
+                                    ui.label(RichText::new(badge::path_display(&hops)).size(12.0));
                                     if let Some(b) = badge::error_stage_badge(&child.outcome_category, child.status_code, child.final_error_class.as_deref(), &child.final_error_message) {
                                         badge_ui(ui, &b.label, b.variant, &b.title);
                                     }
-                                    ui.label(RichText::new(format::token_breakdown_text(child)).size(11.0));
+                                    ui.label(RichText::new(format::token_breakdown_text(child)).size(12.0));
                                     ui.label(format::format_vnd(child.cost_vnd));
                                     if ui.small_button("Chi tiết").clicked() {
                                         open_child = Some(child.request_id.clone());

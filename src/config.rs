@@ -31,6 +31,35 @@ pub struct Config {
     /// Mặc định "1h" như Web UI (DEFAULT_LOGS_FILTER.since = "1h" từ v0.5.11).
     #[serde(default = "default_since_preset")]
     pub since_preset: String,
+    // ---- v0.1.9: nhớ TOÀN BỘ bộ lọc + LIVE + hình học cửa sổ ----
+    // Chủ phàn nàn mỗi lần mở app phải cấu hình lại. Các trường dưới đây
+    // được app đồng bộ tự động (sync_persisted_state) và khôi phục khi mở.
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub leg_id: String,
+    #[serde(default)]
+    pub cache_status: String,
+    #[serde(default)]
+    pub request_type: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub error_class: String,
+    #[serde(default)]
+    pub tag_filter: String,
+    #[serde(default)]
+    pub triage: [bool; 7],
+    #[serde(default = "default_true")]
+    pub live_on: bool,
+    #[serde(default)]
+    pub win_x: Option<f32>,
+    #[serde(default)]
+    pub win_y: Option<f32>,
+    #[serde(default)]
+    pub win_w: Option<f32>,
+    #[serde(default)]
+    pub win_h: Option<f32>,
 }
 
 fn default_since_preset() -> String {
@@ -65,6 +94,19 @@ impl Default for Config {
             start_in_tray: false,
             view_mode: default_view_mode(),
             since_preset: default_since_preset(),
+            outcome: String::new(),
+            leg_id: String::new(),
+            cache_status: String::new(),
+            request_type: String::new(),
+            client_id: String::new(),
+            error_class: String::new(),
+            tag_filter: String::new(),
+            triage: [false; 7],
+            live_on: true,
+            win_x: None,
+            win_y: None,
+            win_w: None,
+            win_h: None,
         }
     }
 }
