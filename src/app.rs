@@ -197,6 +197,9 @@ pub struct NhLogsApp {
     show_settings: bool,
     theme_applied: bool,
     started_hidden: bool,
+    // cửa sổ đang ẩn xuống tray — khi ẩn, update() tự hẹn repaint 400ms
+    // để còn rút sự kiện tray (v0.1.4, xem update()).
+    window_hidden: bool,
     // kênh
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -333,6 +336,7 @@ impl NhLogsApp {
             show_settings: false,
             theme_applied: false,
             started_hidden: false,
+            window_hidden: false,
             tx,
             rx,
             ctx_handle: Arc::new(Mutex::new(None)),
@@ -1003,6 +1007,8 @@ impl eframe::App for NhLogsApp {
             });
             if self.cfg.start_in_tray && self.tray.is_some() && !self.started_hidden {
                 self.started_hidden = true;
+                self.window_hidden = true;
+                crate::log::line("window hidden (start_in_tray)");
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
@@ -1012,11 +1018,21 @@ impl eframe::App for NhLogsApp {
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_hidden = true;
+            crate::log::line("window hidden (close -> tray)");
         }
-        // Hành động từ tray: pump thread (tray.rs) đã gửi qua mpsc + đánh
-        // thức bằng request_repaint — ở đây chỉ rút ra xử lý. Rút CẠN mọi
-        // action đang chờ mỗi frame.
-        let tray_actions: Vec<TrayAction> = match &self.tray_rx {
+        // Đang ẩn xuống tray: tự hẹn frame kế sau 400ms để update() còn
+        // chạy mà rút sự kiện tray — không trông cậy duy nhất vào
+        // request_repaint từ thread pump (v0.1.4).
+        if self.window_hidden {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
+        // Hành động từ tray — HAI đường (v0.1.4): (1) pump thread gửi qua
+        // mpsc + request_repaint; (2) rút trực tiếp receiver tray-icon
+        // ngay trong update(). Hai đường cạnh tranh trên cùng một kênh
+        // crossbeam nên mỗi sự kiện chỉ được xử lý đúng một lần; một
+        // đường chết thì đường còn lại vẫn cứu được.
+        let mut tray_actions: Vec<TrayAction> = match &self.tray_rx {
             Some(rx) => {
                 let mut v = Vec::new();
                 while let Ok(a) = rx.try_recv() {
@@ -1026,7 +1042,11 @@ impl eframe::App for NhLogsApp {
             }
             None => Vec::new(),
         };
+        if self.tray.is_some() {
+            tray_actions.extend(crate::tray::poll_direct());
+        }
         for action in tray_actions {
+            crate::log::line(&format!("tray action {action:?}"));
             self.handle_tray_action(ctx, action);
         }
 
@@ -1256,12 +1276,18 @@ impl NhLogsApp {
     fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
         match action {
             TrayAction::Show => {
+                self.window_hidden = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                crate::log::line("window shown (tray Show)");
             }
             TrayAction::OnlyErrors => {
+                self.window_hidden = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                crate::log::line("window shown (tray OnlyErrors)");
                 if self.outcome != "final_error" {
                     self.outcome = "final_error".to_string();
                     self.apply_filter_change();
@@ -1285,6 +1311,7 @@ impl NhLogsApp {
     /// tray), dừng SSE, đóng viewport, và process::exit(0) là đường ra
     /// bảo đảm cuối cùng kể cả khi vòng lặp eframe đã ngủ.
     fn quit_app(&mut self, ctx: &egui::Context) {
+        crate::log::line("quit_app");
         self.quitting = true;
         self.stop_sse();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2488,6 +2515,11 @@ impl NhLogsApp {
                 ui.label(RichText::new("Admin token hiện CHƯA được gửi đi — cách backend trích token (T-AUTH-2) chưa verify; app chỉ chạy khi daemon không đặt NH_ADMIN_TOKEN.").size(11.0).color(ui.visuals().weak_text_color()));
                 ui.checkbox(&mut self.cfg.toast_on_final_error, "Toast khi có request lỗi cuối (final_error)");
                 ui.checkbox(&mut self.cfg.start_in_tray, "Khởi động ẩn trong tray (chỉ Windows)");
+                ui.label(RichText::new(format!(
+                    "Phiên bản nh-logs v{} · File log chẩn đoán: {}",
+                    env!("CARGO_PKG_VERSION"),
+                    crate::log::log_path().display()
+                )).size(11.0).color(ui.visuals().weak_text_color()));
                 ui.horizontal(|ui| {
                     if ui.button("Lưu cấu hình").clicked() {
                         self.page_size = self.cfg.page_size;

@@ -28,6 +28,25 @@ pub enum TrayAction {
     Quit,
 }
 
+/// ID cố định của các mục menu tray — dùng chung cho create(), thread
+/// pump và đường poll trực tiếp trong update() (v0.1.4).
+pub const ID_SHOW: &str = "show";
+pub const ID_ERRORS: &str = "only_errors";
+pub const ID_PAUSE: &str = "toggle_pause";
+pub const ID_WEBUI: &str = "open_webui";
+pub const ID_QUIT: &str = "quit";
+
+pub fn action_for_id(id: &str) -> Option<TrayAction> {
+    match id {
+        ID_SHOW => Some(TrayAction::Show),
+        ID_ERRORS => Some(TrayAction::OnlyErrors),
+        ID_PAUSE => Some(TrayAction::TogglePause),
+        ID_WEBUI => Some(TrayAction::OpenWebUi),
+        ID_QUIT => Some(TrayAction::Quit),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::TrayAction;
@@ -43,11 +62,6 @@ mod imp {
 
     pub struct TrayHandle {
         _tray: TrayIcon,
-        id_show: String,
-        id_errors: String,
-        id_pause: String,
-        id_webui: String,
-        id_quit: String,
     }
 
     /// Icon tray = logo nh-logs 256×256 (src/icon.rs — cùng bản raster với
@@ -84,11 +98,11 @@ mod imp {
     }
 
     pub fn create(tooltip: &str) -> Option<TrayHandle> {
-        let show = MenuItem::with_id("show", "Mở NH Logs", true, None);
-        let errors = MenuItem::with_id("only_errors", "Chỉ lỗi", true, None);
-        let pause = MenuItem::with_id("toggle_pause", "Tạm dừng LIVE", true, None);
-        let webui = MenuItem::with_id("open_webui", "Mở Web UI", true, None);
-        let quit = MenuItem::with_id("quit", "Thoát", true, None);
+        let show = MenuItem::with_id(super::ID_SHOW, "Mở NH Logs", true, None);
+        let errors = MenuItem::with_id(super::ID_ERRORS, "Chỉ lỗi", true, None);
+        let pause = MenuItem::with_id(super::ID_PAUSE, "Tạm dừng LIVE", true, None);
+        let webui = MenuItem::with_id(super::ID_WEBUI, "Mở Web UI", true, None);
+        let quit = MenuItem::with_id(super::ID_QUIT, "Thoát", true, None);
         let menu = Menu::new();
         menu.append_items(&[
             &show,
@@ -106,15 +120,16 @@ mod imp {
         if let Some(icon) = make_icon() {
             builder = builder.with_icon(icon);
         }
-        let tray = builder.build().ok()?;
-        Some(TrayHandle {
-            _tray: tray,
-            id_show: "show".to_string(),
-            id_errors: "only_errors".to_string(),
-            id_pause: "toggle_pause".to_string(),
-            id_webui: "open_webui".to_string(),
-            id_quit: "quit".to_string(),
-        })
+        match builder.build() {
+            Ok(tray) => {
+                crate::log::line("tray create OK");
+                Some(TrayHandle { _tray: tray })
+            }
+            Err(e) => {
+                crate::log::line(&format!("tray create FAIL: {e}"));
+                None
+            }
+        }
     }
 
     impl TrayHandle {
@@ -128,29 +143,17 @@ mod imp {
         /// Chạy tới khi app đóng kênh (tiến trình sắp thoát). Double-click
         /// icon = Show.
         pub fn spawn_event_pump(&self, tx: Sender<TrayAction>, ctx_handle: CtxHandle) {
-            let ids = (
-                self.id_show.clone(),
-                self.id_errors.clone(),
-                self.id_pause.clone(),
-                self.id_webui.clone(),
-                self.id_quit.clone(),
-            );
+            crate::log::line("tray pump start");
             std::thread::spawn(move || loop {
                 let mut acted = false;
                 match MenuEvent::receiver().recv_timeout(Duration::from_millis(200)) {
                     Ok(ev) => {
-                        let id = ev.id().0.as_str();
-                        let action = match id {
-                            _ if id == ids.0 => Some(TrayAction::Show),
-                            _ if id == ids.1 => Some(TrayAction::OnlyErrors),
-                            _ if id == ids.2 => Some(TrayAction::TogglePause),
-                            _ if id == ids.3 => Some(TrayAction::OpenWebUi),
-                            _ if id == ids.4 => Some(TrayAction::Quit),
-                            _ => None,
-                        };
-                        if let Some(a) = action {
+                        let id = ev.id().0.clone();
+                        crate::log::line(&format!("pump menu event id={id}"));
+                        if let Some(a) = super::action_for_id(&id) {
                             acted = true;
                             if tx.send(a).is_err() {
+                                crate::log::line("pump stop: app channel closed");
                                 return; // app đã đi — pump tự kết thúc
                             }
                         }
@@ -159,6 +162,7 @@ mod imp {
                 }
                 while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
                     if let TrayIconEvent::DoubleClick { .. } = ev {
+                        crate::log::line("pump tray double-click");
                         acted = true;
                         if tx.send(TrayAction::Show).is_err() {
                             return;
@@ -174,6 +178,30 @@ mod imp {
                 }
             });
         }
+    }
+
+    /// Đường dự phòng v0.1.4: app tự rút sự kiện tray NGAY trong update()
+    /// mỗi frame. Receiver của tray-icon là kênh crossbeam dùng chung —
+    /// thread pump và update() là hai consumer cạnh tranh, mỗi sự kiện
+    /// chỉ tới đúng một nơi, không xử lý trùng. Nếu một đường chết (pump
+    /// không nhận được sự kiện / update() ngủ khi ẩn), đường còn lại vẫn
+    /// bắt được.
+    pub fn poll_direct() -> Vec<TrayAction> {
+        let mut out = Vec::new();
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            let id = ev.id().0.clone();
+            crate::log::line(&format!("poll menu event id={id}"));
+            if let Some(a) = super::action_for_id(&id) {
+                out.push(a);
+            }
+        }
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::DoubleClick { .. } = ev {
+                crate::log::line("poll tray double-click");
+                out.push(TrayAction::Show);
+            }
+        }
+        out
     }
 }
 
@@ -197,6 +225,10 @@ mod imp {
         /// hàm này khi create() trả Some).
         pub fn spawn_event_pump(&self, _tx: Sender<TrayAction>, _ctx_handle: CtxHandle) {}
     }
+
+    pub fn poll_direct() -> Vec<TrayAction> {
+        Vec::new()
+    }
 }
 
-pub use imp::{create, TrayHandle};
+pub use imp::{create, poll_direct, TrayHandle};

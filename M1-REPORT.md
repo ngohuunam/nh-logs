@@ -386,3 +386,22 @@ trúc", không vá triệu chứng.
 ### 14.5 Phát hành v0.1.3 (2026-12-08)
 
 - **Đã phát hành:** toàn bộ đợt sửa §14 ra mắt ở bản **v0.1.3** — https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.3 (asset `nh-logs-v0.1.3-windows-x64.exe` do CI windows-latest build từ tag `v0.1.3`).
+
+## 15. Kiểm chứng với daemon thật qua tailnet (2026-12-08)
+Đường vào: Tailscale Serve sẵn có trên Lenovo — https://nhn-lenovo.tail2f8d1e.ts.net:8000 → proxy 127.0.0.1:8000 (daemon giữ bind loopback; tray_config.json đã hoàn nguyên byte-identical, sha 54b53e52). Kết quả kiểm trực tiếp với daemon v0.7.13:
+- health 200; requests 28.623 dòng thật; facets đủ outcome counts (success 27.767 / recovered 582 / final_error 251).
+- detail + diagnostics 200 khi dùng request_id (app dùng đúng request_id; ID số bị 404 là lỗi của phép test, không phải app).
+- turns 6.678, expand 200; export CSV outcome 208 KB, JSONL turns 6 MB.
+- Tags: gắn → hiện → xoá → mất trọn vòng trên daemon thật (tag tạm nh-logs-selftest) — T-AUTH-3 CHỐT.
+- SSE: ticket cấp ngay với header của app; stream 200 text/event-stream, event connected (principal ui_admin); 12 keep-alive `: keep-alive` trong 125s ngâm (nhịp ~10s nếu đều — đường test qua 2 lớp proxy có đệm nên không đo chính xác cadence; kết luận chắc chắn: daemon CÓ gửi keep-alive, liveness theo byte của v0.1.3 được nuôi). Không có request_logged trong cửa sổ ngâm vì router không có traffic từ 07:25 cùng ngày (sự thật dữ liệu, không phải lỗi — export since 1h = 0 dòng là đúng).
+- Còn NOT_VERIFIED duy nhất: tray runtime trên desktop Windows (mở lại/thoát từ khay) — không có đường tự test từ VM.
+
+## 16. v0.1.4 — tray vẫn chết trên Windows thật + làm lại 2 đường + log chẩn đoán (2026-12-09)
+- Chủ báo 2026-12-09 08:38: v0.1.3 chạy thật vẫn không mở lại cửa sổ từ tray, không thoát được từ tray. Kiến trúc pump-thread của v0.1.3 KHÔNG cứu được — nguyên nhân chính xác chưa xác định được từ xa (không có desktop Windows để tái hiện); ngừng đoán mò, chuyển sang (a) hai đường nhận sự kiện độc lập và (b) log chẩn đoán ghi file để lần chạy tới có bằng chứng.
+- Thay đổi:
+  1. **Đường 2 — poll trực tiếp trong update()**: app tự rút MenuEvent/TrayIconEvent receiver mỗi frame (tray::poll_direct). Receiver là kênh crossbeam dùng chung: pump thread và update() là 2 consumer cạnh tranh, mỗi sự kiện chỉ tới đúng 1 nơi, không xử lý trùng.
+  2. **Khi cửa sổ ẩn, update() tự hẹn repaint mỗi 400ms** (request_repaint_after theo cờ window_hidden) — update() không còn phụ thuộc hoàn toàn vào request_repaint từ pump mới chạy được lúc ẩn.
+  3. **Show thêm Minimized(false)** giữa Visible(true) và Focus.
+  4. **Log chẩn đoán** src/log.rs → %APPDATA%\nh-logs\nh-logs.log: ghi start + version, tray create OK/FAIL, pump start, từng menu event thô (id) ở cả 2 đường, từng tray action được xử lý, hide/show/quit. Mở Cấu hình thấy dòng phiên bản + đường dẫn log để đối chiếu bản đang chạy.
+  5. Gọn tray.rs: ID menu thành hằng dùng chung (action_for_id), bỏ lưu id trùng trong TrayHandle.
+- Kiểm chứng tại VM: cargo test --release 62/62 PASS; self-test stub OK (gồm SSE reconnect); cargo check --target x86_64-pc-windows-gnu PASS. Runtime tray Windows vẫn NOT_VERIFIED cho tới khi chủ chạy v0.1.4 — lần này nếu còn lỗi, file nh-logs.log sẽ cho biết sự kiện có tới app hay không (phân biệt lỗi phân phối sự kiện của tray-icon/winit với lỗi xử lý của app).

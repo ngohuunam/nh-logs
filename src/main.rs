@@ -9,6 +9,7 @@
 
 mod api;
 mod app;
+mod log;
 mod badge;
 mod config;
 mod fonts;
@@ -28,6 +29,11 @@ fn main() {
         std::process::exit(run_self_test(&args));
     }
     let cfg = config::load();
+    crate::log::line(&format!(
+        "start nh-logs v{} base_url={}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.base_url
+    ));
     // Icon cửa sổ = logo nh-logs (src/icon.rs); giải mã fail thì chạy không icon.
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 860.0])
