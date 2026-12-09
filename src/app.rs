@@ -197,6 +197,11 @@ pub struct NhLogsApp {
     show_settings: bool,
     theme_applied: bool,
     started_hidden: bool,
+    /// v0.1.11: cửa sổ sinh ngoài màn hình 1×1 (start_in_tray) và chưa
+    /// từng được đưa về hình học thật — lần Show đầu tiên phải khôi
+    /// phục vị trí/kích thước, và sync hình học phải bỏ qua trạng thái
+    /// sinh này kẻo ghi đè hình học đã nhớ bằng (-32000,-32000)/1×1.
+    offscreen_start: bool,
     // cửa sổ đang ẩn xuống tray — khi ẩn, update() tự hẹn repaint 400ms
     // để còn rút sự kiện tray (v0.1.4, xem update()).
     window_hidden: bool,
@@ -271,6 +276,7 @@ impl NhLogsApp {
         let saved_triage = cfg.triage;
         let saved_live_on = cfg.live_on;
         let tray = crate::tray::create("NH Logs — đang kết nối…");
+        let offscreen_start = cfg.start_in_tray && tray.is_some();
         let mut app = Self {
             cfg,
             mode,
@@ -326,6 +332,7 @@ impl NhLogsApp {
             show_settings: false,
             theme_applied: false,
             started_hidden: false,
+            offscreen_start,
             window_hidden: false,
             state_dirty: false,
             last_state_save: Instant::now(),
@@ -1047,10 +1054,14 @@ impl NhLogsApp {
             if c.triage != self.triage { c.triage = self.triage; self.state_dirty = true; }
             if c.live_on != self.live_on { c.live_on = self.live_on; self.state_dirty = true; }
         }
-        let (pos, size) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.outer_rect.map(|r| r.min), v.inner_rect.map(|r| r.size()))
-        });
+        let (pos, size) = if self.offscreen_start {
+            (None, None) // đang ở trạng thái sinh 1×1 ngoài màn hình — không ghi
+        } else {
+            ctx.input(|i| {
+                let v = i.viewport();
+                (v.outer_rect.map(|r| r.min), v.inner_rect.map(|r| r.size()))
+            })
+        };
         if let (Some(p), Some(s)) = (pos, size) {
             if s.x >= 800.0 && s.y >= 500.0 {
                 let c = &mut self.cfg;
@@ -1108,6 +1119,7 @@ impl eframe::App for NhLogsApp {
                     // start_in_tray nhưng tray dựng hỏng: cửa sổ đang ẩn
                     // theo builder — hiện lại ngay, không kẹt người dùng.
                     crate::log::line("start_in_tray but NO tray -> show window");
+                    self.restore_geometry_cmds(ctx);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
             }
@@ -1376,10 +1388,29 @@ impl eframe::App for NhLogsApp {
 }
 
 impl NhLogsApp {
+    /// Đưa cửa sổ về hình học đã nhớ (hoặc mặc định 1440×860) — dùng
+    /// khi cửa sổ sinh ngoài màn hình (offscreen_start) được mở lần đầu,
+    /// hoặc khi start_in_tray mà tray hỏng nên phải tự hiện ở frame đầu.
+    fn restore_geometry_cmds(&self, ctx: &egui::Context) {
+        let (w, h) = match (self.cfg.win_w, self.cfg.win_h) {
+            (Some(w), Some(h)) if w >= 800.0 && h >= 500.0 => (w, h),
+            _ => (1440.0, 860.0),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        if let (Some(x), Some(y)) = (self.cfg.win_x, self.cfg.win_y) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+        }
+    }
+
     /// Xử lý 1 action từ tray (đi qua pump thread + mpsc, xem tray.rs).
     fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
         match action {
             TrayAction::Show => {
+                if self.offscreen_start {
+                    self.offscreen_start = false;
+                    self.restore_geometry_cmds(ctx);
+                    crate::log::line("window restored from off-screen start");
+                }
                 self.window_hidden = false;
                 // v0.1.7: cửa sổ đã được hiện bởi Win32 ở thread pump —
                 // KHÔNG gửi lại Visible/Minimized ở đây (hai hệ cùng điều
@@ -1390,6 +1421,11 @@ impl NhLogsApp {
                 crate::log::line("window shown (tray Show)");
             }
             TrayAction::OnlyErrors => {
+                if self.offscreen_start {
+                    self.offscreen_start = false;
+                    self.restore_geometry_cmds(ctx);
+                    crate::log::line("window restored from off-screen start");
+                }
                 self.window_hidden = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 crate::log::line("window shown (tray OnlyErrors)");
@@ -2022,7 +2058,18 @@ impl NhLogsApp {
                     } else {
                         None
                     };
-                    let text_zone = (widths[5] - PAD * 2.0 - BADGE_ZONE).max(50.0);
+                    // v0.1.11: vùng badge cố định CHỈ trừ khi hàng thật
+                    // sự có badge — hàng không badge (đa số: success)
+                    // cho chữ dùng toàn bộ ô. Bản trước trừ 232px vô
+                    // điều kiện nên đường đi bị cắt còn "XING-2 …" ở
+                    // mọi hàng dù bên phải trống trơn (chủ chụp ảnh
+                    // gửi 2026-12-09 21:00).
+                    let has_badge = err_badge.is_some() || drift_label.is_some();
+                    let text_zone = if has_badge {
+                        (widths[5] - PAD * 2.0 - BADGE_ZONE).max(50.0)
+                    } else {
+                        (widths[5] - PAD * 2.0).max(50.0)
+                    };
                     let shown = elide_to_width(ui, &path_text, font_cell.clone(), text_zone);
                     let color = if is_final_error {
                         if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xB9, 0x1C, 0x1C) }

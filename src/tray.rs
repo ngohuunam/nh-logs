@@ -39,6 +39,14 @@ pub const ID_PAUSE: &str = "toggle_pause";
 pub const ID_WEBUI: &str = "open_webui";
 pub const ID_QUIT: &str = "quit";
 
+/// Tiêu đề cửa sổ DUY NHẤT của app, kèm version (chủ yêu cầu
+/// 2026-12-09): mọi ảnh chụp / log đều tự khai đang chạy bản nào, hết
+/// cảnh đoán version. Mọi chỗ tìm cửa sổ theo tiêu đề (watcher,
+/// subclass, Win32 show) đều phải dùng hàm này.
+pub fn window_title() -> String {
+    format!("NH Logs v{}", env!("CARGO_PKG_VERSION"))
+}
+
 pub fn action_for_id(id: &str) -> Option<TrayAction> {
     match id {
         ID_SHOW => Some(TrayAction::Show),
@@ -149,6 +157,8 @@ mod imp {
     }
 
     const WM_CLOSE: u32 = 0x0010;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_CLOSE: usize = 0xF060;
 
     static CLOSE_TX: Mutex<Option<Sender<TrayAction>>> = Mutex::new(None);
     static CLOSE_CTX: Mutex<Option<CtxHandle>> = Mutex::new(None);
@@ -161,9 +171,17 @@ mod imp {
         _uid: usize,
         _refdata: usize,
     ) -> isize {
-        if msg == WM_CLOSE {
+        // WM_CLOSE là đường chuẩn, nhưng cú bấm X đi qua WM_SYSCOMMAND/
+        // SC_CLOSE TRƯỚC và chỉ thành WM_CLOSE nếu window proc gốc gọi
+        // DefWindowProc — chặn cả hai điểm, điểm nào tới trước thì xử,
+        // IsWindowVisible làm chốt chống xử trùng (v0.1.11).
+        let is_close = msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_CLOSE);
+        if is_close {
+            if IsWindowVisible(hwnd) == 0 {
+                return 0;
+            }
             ShowWindow(hwnd, SW_HIDE);
-            crate::log::line("win32 subclass: WM_CLOSE -> hidden to tray");
+            crate::log::line("win32 subclass: close -> hidden to tray");
             if let Ok(slot) = CLOSE_TX.lock() {
                 if let Some(tx) = slot.as_ref() {
                     let _ = tx.send(TrayAction::HideToTray);
@@ -185,7 +203,7 @@ mod imp {
 
     /// Tìm HWND cửa sổ chính (tiêu đề "NH Logs" + khớp PID), 0 nếu chưa có.
     fn find_main_hwnd() -> isize {
-        let title: Vec<u16> = "NH Logs\0".encode_utf16().collect();
+        let title: Vec<u16> = super::window_title().encode_utf16().chain(std::iter::once(0)).collect();
         let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
         if hwnd == 0 {
             return 0;
@@ -227,7 +245,7 @@ mod imp {
     pub fn spawn_startup_hide_watcher() {
         std::thread::spawn(|| {
             let start = std::time::Instant::now();
-            let title: Vec<u16> = "NH Logs\0".encode_utf16().collect();
+            let title: Vec<u16> = super::window_title().encode_utf16().chain(std::iter::once(0)).collect();
             let mut hidden_at: Option<std::time::Instant> = None;
             while start.elapsed() < Duration::from_secs(6) {
                 let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
@@ -264,7 +282,7 @@ mod imp {
     /// này (tránh đụng cửa sổ trùng tên của app khác), rồi hiện bằng
     /// ShowWindow. Trả về true nếu đã gọi được ShowWindow đúng cửa sổ.
     fn win32_show_main_window() -> bool {
-        let title: Vec<u16> = "NH Logs\0".encode_utf16().collect();
+        let title: Vec<u16> = super::window_title().encode_utf16().chain(std::iter::once(0)).collect();
         let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
         if hwnd == 0 {
             crate::log::line("win32 show: FindWindow(NH Logs) = 0");

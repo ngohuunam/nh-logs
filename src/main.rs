@@ -48,11 +48,23 @@ fn main() {
         _ => (1440.0, 860.0),
     };
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([win_w, win_h])
-        .with_title("NH Logs")
+        .with_title(crate::tray::window_title())
         .with_visible(!cfg.start_in_tray);
-    if let (Some(x), Some(y)) = (cfg.win_x, cfg.win_y) {
-        viewport = viewport.with_position([x, y]);
+    if cfg.start_in_tray {
+        // v0.1.11: sinh cửa sổ NGOÀI MÀN HÌNH ở cỡ 1×1. eframe ép hiện
+        // cửa sổ sau frame đầu (post_rendering set_visible(true) vô điều
+        // kiện) — hiện ở (-32000,-32000) cỡ 1×1 thì không ai thấy được,
+        // hết phụ thuộc vào watcher 5ms chạy đua với nhịp quét màn hình
+        // (v0.1.9 vẫn chớp trên máy thật). Lần mở thật đầu tiên từ tray,
+        // app tự đưa cửa sổ về hình học đã nhớ (app.rs: offscreen_start).
+        viewport = viewport
+            .with_inner_size([1.0, 1.0])
+            .with_position([-32000.0, -32000.0]);
+    } else {
+        viewport = viewport.with_inner_size([win_w, win_h]);
+        if let (Some(x), Some(y)) = (cfg.win_x, cfg.win_y) {
+            viewport = viewport.with_position([x, y]);
+        }
     }
     if cfg.start_in_tray {
         crate::tray::spawn_startup_hide_watcher();
