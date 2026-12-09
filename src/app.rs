@@ -841,20 +841,58 @@ fn variant_colors(v: BadgeVariant, dark: bool) -> (Color32, Color32) {
     }
 }
 
-fn badge_ui(ui: &mut egui::Ui, label: &str, variant: BadgeVariant, title: &str) {
-    let dark = ui.visuals().dark_mode;
-    let (bg, fg) = variant_colors(variant, dark);
-    let resp = egui::Frame::none()
-        .fill(bg)
-        .rounding(egui::Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(11.0).color(fg));
-        })
-        .response;
+/// Chiều cao badge cố định — LUÔN lọt trong hàng 25px, không bao giờ đè
+/// lên hàng trên/dưới (v0.1.7: bản cũ dùng Frame + Label, nhãn dài bị
+/// wrap 2 dòng làm badge phình cao hơn hàng, tràn sơn cả 2 phía).
+pub const BADGE_H: f32 = 17.0;
+
+/// Vẽ badge bằng painter với kích thước đo trước: cao đúng BADGE_H,
+/// rộng = chữ + 12px đệm. Không wrap, không tràn.
+fn badge_paint(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32, title: &str) {
+    let font = egui::FontId::proportional(11.0);
+    let text_w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), fg).size().x);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(text_w + 12.0, BADGE_H), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::Rounding::same(4.0), bg);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
     if !title.is_empty() {
         resp.on_hover_text(title);
     }
+}
+
+/// Bề rộng badge sẽ chiếm (để cột Đường đi chừa chỗ theo số đo thật,
+/// không ước lượng mò như bản cũ).
+fn badge_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font = egui::FontId::proportional(11.0);
+    ui.fonts(|f| f.layout_no_wrap(label.to_string(), font, Color32::BLACK).size().x) + 12.0
+}
+
+/// Cắt chuỗi theo bề rộng pixel đo thật (thêm "…" ở cuối) — thay phép
+/// chia 6.4px/ký tự của bản cũ vốn sai lệch theo từng chuỗi, làm chữ
+/// tràn sang cột bên cạnh.
+fn elide_to_width(ui: &egui::Ui, text: &str, font: egui::FontId, max_w: f32) -> String {
+    let w = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::BLACK).size().x);
+    if w(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let cand: String = chars.iter().take(mid).collect::<String>() + "…";
+        if w(&cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    chars.iter().take(lo).collect::<String>() + "…"
+}
+
+fn badge_ui(ui: &mut egui::Ui, label: &str, variant: BadgeVariant, title: &str) {
+    let dark = ui.visuals().dark_mode;
+    let (bg, fg) = variant_colors(variant, dark);
+    badge_paint(ui, label, bg, fg, title);
 }
 
 /// Chip tag có màu theo bảng 8 màu cố định (SPEC §6.5 — backend trả color_index
@@ -891,13 +929,7 @@ fn chain_badge(ui: &mut egui::Ui, request_type: &str) {
     let dark = ui.visuals().dark_mode;
     let v = badge::chain_variant(request_type);
     let (bg, fg) = chain_colors(v, dark);
-    egui::Frame::none()
-        .fill(bg)
-        .rounding(egui::Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(badge::chain_label(request_type)).size(11.0).color(fg));
-        });
+    badge_paint(ui, badge::chain_label(request_type), bg, fg, "");
 }
 
 /// Rút gọn giao thức kiểu shortProto của format-vi.ts (bản đơn giản từ M1).
@@ -1262,15 +1294,16 @@ impl NhLogsApp {
         match action {
             TrayAction::Show => {
                 self.window_hidden = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                // v0.1.7: cửa sổ đã được hiện bởi Win32 ở thread pump —
+                // KHÔNG gửi lại Visible/Minimized ở đây (hai hệ cùng điều
+                // khiển hiển thị trong một lần mở là nghi phạm chớp tắt
+                // lần mở đầu). egui tự đồng bộ trạng thái hiển thị từ
+                // winit mỗi frame. Chỉ lấy focus.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 crate::log::line("window shown (tray Show)");
             }
             TrayAction::OnlyErrors => {
                 self.window_hidden = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 crate::log::line("window shown (tray OnlyErrors)");
                 if self.outcome != "final_error" {
@@ -1450,11 +1483,17 @@ impl NhLogsApp {
                     }
                 }
                 ui.checkbox(&mut self.live_on, "LIVE").on_hover_text("Bật/tắt kênh SSE");
-                if ui.button("Chỉ lỗi").clicked() {
-                    if self.outcome != "final_error" {
-                        self.outcome = "final_error".to_string();
-                        self.apply_filter_change();
-                    }
+                // "Chỉ lỗi" là nút BẬT/TẮT (v0.1.7 — bản cũ một chiều: bật
+                // xong bấm nữa không tắt được, chủ phàn nàn 2026-12-09).
+                // selectable_label cho thấy trạng thái đang bật.
+                let only_errors = self.outcome == "final_error";
+                if ui.selectable_label(only_errors, "Chỉ lỗi").clicked() {
+                    self.outcome = if only_errors {
+                        String::new()
+                    } else {
+                        "final_error".to_string()
+                    };
+                    self.apply_filter_change();
                 }
                 ui.separator();
                 if ui.button("Mở Web UI").clicked() {
@@ -1821,6 +1860,9 @@ impl NhLogsApp {
                         // 6. Đường đi / Nguồn lỗi — 1 dòng: hops + chip sess +
                         // badge lỗi + badge drift (như Web UI)
                         ui.allocate_ui_with_layout(egui::vec2(widths[5], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            // Clip cứng theo ô: không phần tử nào trong ô
+                            // được sơn tràn sang cột/hàng khác (v0.1.7).
+                            ui.set_clip_rect(ui.max_rect());
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let hops = badge::parse_hops(&item.path_summary, is_final_error);
                             let mut path_text = badge::path_display(&hops);
@@ -1829,11 +1871,23 @@ impl NhLogsApp {
                                 path_text.push_str(&chip);
                             }
                             let err_badge = badge::error_stage_badge(&item.outcome_category, item.status_code, item.final_error_class.as_deref(), &item.final_error_message);
-                            // chừa chỗ cho badge lỗi/drift ở cuối ô
-                            let reserve = if err_badge.is_some() { 150.0 } else { 8.0 }
-                                + if item.drift_count.unwrap_or(0) > 0 { 92.0 } else { 0.0 };
-                            let budget = ((widths[5] - reserve) / 6.4) as usize;
-                            let shown = head_truncate(&path_text, budget.max(8));
+                            // Chừa chỗ cho badge lỗi/drift theo SỐ ĐO THẬT
+                            // của từng badge (bản cũ chừa cố định 150/92px
+                            // theo ước lượng — chỗ thì thừa chỗ thì thiếu,
+                            // chữ tràn cột là từ đây).
+                            let drift_label = if item.drift_count.unwrap_or(0) > 0 {
+                                Some(format!("⚠ Wire ({})", item.drift_count.unwrap_or(0)))
+                            } else {
+                                None
+                            };
+                            let mut reserve = 4.0f32;
+                            if let Some(b) = &err_badge {
+                                reserve += badge_width(ui, &b.label) + 5.0;
+                            }
+                            if let Some(dl) = &drift_label {
+                                reserve += badge_width(ui, dl) + 5.0;
+                            }
+                            let shown = elide_to_width(ui, &path_text, egui::FontId::proportional(12.0), (widths[5] - reserve).max(30.0));
                             let mut text = RichText::new(shown).size(12.0);
                             if is_final_error {
                                 text = text.color(if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xB9, 0x1C, 0x1C) });
@@ -1846,19 +1900,20 @@ impl NhLogsApp {
                             if let Some(b) = &err_badge {
                                 badge_ui(ui, &b.label, b.variant, &b.title);
                             }
-                            if item.drift_count.unwrap_or(0) > 0 {
-                                badge_ui(ui, &format!("⚠ Wire ({})", item.drift_count.unwrap_or(0)), BadgeVariant::Warning, "");
+                            if let Some(dl) = &drift_label {
+                                badge_ui(ui, dl, BadgeVariant::Warning, "");
                             }
                         });
                         // 7. Tokens / Cache — căn phải
                         ui.allocate_ui_with_layout(egui::vec2(widths[6], ROW_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.set_clip_rect(ui.max_rect());
                             let title = format!(
                                 "Input: {} · Output: {} · Cache: {}",
                                 format::format_number(item.input_tokens),
                                 format::format_number(item.output_tokens),
                                 format::format_number(item.cached_tokens)
                             );
-                            ui.label(RichText::new(format::token_breakdown_text(item)).size(11.0)).on_hover_text(title);
+                            ui.add(egui::Label::new(RichText::new(format::token_breakdown_text(item)).size(11.0)).truncate()).on_hover_text(title);
                         });
                         // 8. Độ trễ — căn phải, humanize như Web UI
                         ui.allocate_ui_with_layout(egui::vec2(widths[7], ROW_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1870,6 +1925,8 @@ impl NhLogsApp {
                         });
                         // 10. Tags
                         ui.allocate_ui_with_layout(egui::vec2(widths[9], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_clip_rect(ui.max_rect());
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             for t in &item.tags {
                                 badge_ui(ui, &t.tag, BadgeVariant::Neutral, "");
                             }

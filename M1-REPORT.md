@@ -428,3 +428,15 @@ trúc", không vá triệu chứng.
   1. **Hiện cửa sổ bằng Win32 trực tiếp** (FFI user32, không thêm crate): pump tìm HWND theo tiêu đề "NH Logs" + khớp PID tiến trình, gọi ShowWindow(SW_SHOW/SW_RESTORE) + BringWindowToTop + SetForegroundWindow ở mức OS — không qua egui/winit. Cửa sổ hiện → winit có sự kiện → frame chạy lại → update() rút action trong kênh đồng bộ state. Lệnh egui giữ làm đường phụ. Log mới: `win32 show: ShowWindow OK hwnd=...` (hoặc dòng lỗi FindWindow/pid để chẩn đoán tiếp).
   2. **Hết chớp cửa sổ khi start_in_tray**: main.rs tạo viewport với `with_visible(!cfg.start_in_tray)` — ẩn ngay từ lúc tạo, không còn hiện 1 frame rồi mới ẩn. Nếu tray dựng hỏng, frame đầu tự hiện lại cửa sổ (không kẹt ngoài tray không lối vào).
 - Kiểm chứng tại VM: cargo test --release 62/62 PASS; self-test stub OK; cargo check windows-gnu 0 lỗi. Runtime Windows: chờ chủ chạy v0.1.6.
+
+### 18.1 Phát hành v0.1.6 (2026-12-09)
+- **Đã phát hành:** đợt sửa §18 ra mắt ở bản **v0.1.6** — https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.6 (CI windows-latest xanh từ tag v0.1.6, commit c9f2d42c). Chờ chủ chạy thật xác nhận: mở lại từ tray (log phải có `win32 show: ShowWindow OK`) + khởi động không còn chớp cửa sổ.
+
+## 19. v0.1.7 — bảng phải thẳng hàng: badge cố định 17px, cắt chữ đo thật, clip theo ô; "Chỉ lỗi" thành nút bật/tắt; gỡ chớp lần mở đầu (2026-12-09)
+- Chủ phàn nàn kèm ảnh chụp bản thật: cột không thẳng hàng, chữ tràn cột, badge có màu cao hơn hàng đè cả lên/dưới; thêm 2 lỗi: mở lần đầu vẫn chớp cửa sổ; nút "Chỉ lỗi" bật xong không tắt được.
+- Gốc rễ bảng (đọc code + đối chiếu ảnh): badge_ui/chain_badge dùng Frame + Label — nhãn dài (vd "Client ngắt (499)") bị wrap 2 dòng trong ô hẹp → badge phình ~34px > hàng 25px, Align::Center sơn tràn cả 2 phía; chữ đường đi cắt bằng ước lượng 6.4px/ký tự + chừa chỗ badge cố định 150/92px nên tràn/thừa vô tổ chức; ô Tokens không truncate/clip nên tràn trái sang cột Đường đi.
+- Sửa:
+  1. badge_paint mới: đo bề rộng chữ bằng font thật, allocate đúng (chữ + 12px) × **17px cố định**, painter vẽ nền + chữ — không wrap, không vượt hàng. badge_width() cho cột Đường đi chừa chỗ theo số đo từng badge; elide_to_width() cắt chữ theo pixel đo thật (tìm nhị phân + "…"); clip cứng theo rect của ô Đường đi/Tokens/Tags.
+  2. "Chỉ lỗi": selectable_label 2 chiều — bấm lại là tắt, có trạng thái đang bật. (Chip "Tất cả" ở hàng chip vẫn là đường về cũ; từ nay nút topbar tự tắt được.)
+  3. Chớp lần mở đầu: pump chỉ còn Win32 là đường hiện cửa sổ duy nhất (SW_RESTORE chỉ khi cửa sổ đang iconic thật; bỏ gửi Visible/Minimized của egui từ pump khi Win32 đã hiện được; handle Show trong update() bỏ Visible/Minimized trùng, chỉ Focus) — một lần mở chỉ một hệ ra lệnh hiển thị.
+- Kiểm chứng: cargo test --release 62/62 PASS; self-test stub OK; windows-gnu check 0 lỗi; **GUI smoke Xvfb + ảnh chụp kiểm tận mắt**: badge lọt gọn trong hàng, cột thẳng, số căn phải đều (shots/v017-smoke-4.png + bản zoom v017-smoke-5-zoom.png). Lưu ý môi trường: VM mất libxkbcommon-x11 sau thay máy — trích .deb libxkbcommon-x11-0 + libxcb-xkb1 vào /tmp/xkblib + symlink .so + LD_LIBRARY_PATH mới chạy được GUI smoke.

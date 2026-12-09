@@ -108,6 +108,7 @@ mod imp {
         fn SetForegroundWindow(hwnd: isize) -> i32;
         fn BringWindowToTop(hwnd: isize) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
+        fn IsIconic(hwnd: isize) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -139,8 +140,14 @@ mod imp {
             return false;
         }
         unsafe {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
+            // v0.1.7: chỉ SW_RESTORE khi cửa sổ đang thu nhỏ thật —
+            // SW_RESTORE vô điều kiện trên cửa sổ ẩn khiến Windows dựng
+            // lại placement một nhịp (nghi phạm chớp cửa sổ lần mở đầu).
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
         }
@@ -252,17 +259,25 @@ mod imp {
                 //   khi cửa sổ hiện — không khẩn cấp lúc đang ẩn).
                 let show_window = |src: &str| {
                     // Đường chính v0.1.6: Win32 ShowWindow thẳng ở mức OS.
-                    let _ = win32_show_main_window();
-                    // Đường phụ: lệnh egui (áp dụng khi frame chạy lại sau
-                    // khi cửa sổ đã hiện nhờ Win32 — đồng bộ state winit).
+                    let win32_ok = win32_show_main_window();
                     if let Ok(slot) = ctx_handle.lock() {
                         if let Some(ctx) = slot.as_ref() {
                             use eframe::egui::ViewportCommand;
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                            // v0.1.7: Win32 đã hiện được thì KHÔNG gửi thêm
+                            // lệnh Visible/Minimized của egui nữa — hai hệ
+                            // cùng điều khiển hiển thị trong cùng một lần mở
+                            // là nghi phạm chớp tắt lần mở đầu (egui áp
+                            // trạng thái của nó muộn một nhịp so với OS).
+                            // Chỉ còn Focus + repaint để đồng bộ state.
+                            if !win32_ok {
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                            }
                             ctx.send_viewport_cmd(ViewportCommand::Focus);
                             ctx.request_repaint();
-                            crate::log::line(&format!("pump {src}: viewport show cmds sent"));
+                            crate::log::line(&format!(
+                                "pump {src}: show done win32={win32_ok}"
+                            ));
                             return;
                         }
                     }
