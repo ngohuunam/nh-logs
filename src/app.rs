@@ -860,6 +860,21 @@ fn badge_paint(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32, title: 
     }
 }
 
+/// Vẽ badge tại điểm neo trái-giữa cho trước, trả bề rộng đã dùng.
+/// Dùng cho bảng vẽ tay (render_table) — badge nằm đúng tọa độ lưới,
+/// không qua layout.
+fn badge_paint_at(painter: &egui::Painter, ui: &egui::Ui, left_center: egui::Pos2, label: &str, bg: Color32, fg: Color32) -> f32 {
+    let font = egui::FontId::proportional(11.0);
+    let w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), fg).size().x) + 12.0;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(left_center.x, left_center.y - BADGE_H / 2.0),
+        egui::vec2(w, BADGE_H),
+    );
+    painter.rect_filled(rect, egui::Rounding::same(4.0), bg);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    w
+}
+
 /// Bề rộng badge sẽ chiếm (để cột Đường đi chừa chỗ theo số đo thật,
 /// không ước lượng mò như bản cũ).
 fn badge_width(ui: &egui::Ui, label: &str) -> f32 {
@@ -1772,13 +1787,13 @@ impl NhLogsApp {
 
 impl NhLogsApp {
     fn render_table(&mut self, ui: &mut egui::Ui) {
-        // Bố cục compact 1 dòng như Web UI (đợt v0.1.2): hàng 38px, thời
-        // gian 1 dòng, cột Đường đi co giãn lấp đầy bề ngang cửa sổ, 3 cột
-        // số (Tokens / Độ trễ / Chi phí) căn phải. Cột cố định giữ gọn để
-        // cửa sổ hẹp không bị dồn cục, cửa sổ rộng không thừa khoảng trống.
-        // Đợt v0.1.2b (lệnh chủ dự án 2026-12-07): hàng mỏng còn 2/3 —
-        // 38px → 25px; chữ hàng lớn nhất 12px (line ~17px) và badge
-        // (~19px) vẫn lọt trong 25px, không phải giảm cỡ chữ.
+        // v0.1.8 — bảng VẼ TAY bằng painter trên lưới tọa độ CỐ ĐỊNH:
+        // header và mọi hàng dùng CHUNG một mảng độ lệch cột (xs) tính
+        // một lần, từng ô sơn trong rect của nó với clip cứng. Không còn
+        // layout ngang của egui trong hàng — thứ từng làm cột lệch nhau
+        // giữa header/hàng và badge tràn ô (chủ phàn nàn nhiều lần).
+        // Cột Đường đi chia 2 vùng cố định: [chữ ...][badge lỗi/drift]
+        // — badge lỗi thành một cột con thẳng hàng ở mọi hàng.
         let avail = ui.available_width();
         // [thời gian, loại, client, model, giao thức, tokens, độ trễ, chi phí, tags]
         let fixed = [124.0f32, 94.0, 106.0, 130.0, 62.0, 262.0, 62.0, 58.0, 84.0];
@@ -1790,30 +1805,67 @@ impl NhLogsApp {
         ];
         let headers = ["Thời gian", "Loại", "Client", "Model", "Giao thức", "Đường đi / Nguồn lỗi", "Tokens / Cache", "Độ trễ", "Chi phí", "Tags"];
         const ROW_H: f32 = 25.0;
+        const HEADER_H: f32 = 22.0;
+        const PAD: f32 = 6.0;
+        // Vùng badge cố định trong ô Đường đi: đủ cho badge lỗi dài nhất
+        // ("Client ngắt (499)") + badge drift ("⚠ Wire (n)") + khoảng hở.
+        const BADGE_ZONE: f32 = 208.0;
+        let total_w: f32 = widths.iter().sum::<f32>().max(avail);
+        let mut xs = [0.0f32; 11];
+        for i in 0..10 {
+            xs[i + 1] = xs[i] + widths[i];
+        }
+        let dark = ui.visuals().dark_mode;
+        let text_color = ui.visuals().text_color();
+        let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
         let mut clicked: Option<usize> = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            // Pitch hàng = ROW_H + separator: spacing dọc mặc định của egui
-            // cộng ~12px/hàng (đo pixel trên smoke v0.1.2b lần 1: pitch 37
-            // khi ROW_H 25) — về 0 để pitch thật ≈ 26px như lệnh 25px.
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.horizontal(|ui| {
-                for (i, h) in headers.iter().enumerate() {
-                    let right = matches!(i, 6 | 7 | 8);
-                    let layout = if right {
-                        egui::Layout::right_to_left(egui::Align::Center)
-                    } else {
-                        egui::Layout::left_to_right(egui::Align::Center)
-                    };
-                    ui.allocate_ui_with_layout(egui::vec2(widths[i], 22.0), layout, |ui| {
-                        ui.label(RichText::new(*h).strong().size(11.0));
-                    });
+            let total_h = HEADER_H + 1.0 + self.items.len() as f32 * (ROW_H + 1.0);
+            let (area, _) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::hover());
+            let painter = ui.painter_at(area);
+            let font_head = egui::FontId::proportional(11.0);
+            let font_cell = egui::FontId::proportional(12.0);
+            let font_small = egui::FontId::proportional(11.0);
+            let font_mono = egui::FontId::monospace(11.5);
+            let font_mono_s = egui::FontId::monospace(11.0);
+            let left = |cell: &egui::Rect| egui::pos2(cell.min.x + PAD, cell.center().y);
+            let right = |cell: &egui::Rect| egui::pos2(cell.max.x - PAD, cell.center().y);
+            let cell_of = |row: &egui::Rect, i: usize| {
+                egui::Rect::from_min_size(
+                    egui::pos2(area.min.x + xs[i], row.min.y),
+                    egui::vec2(widths[i], row.height()),
+                )
+            };
+            // ---- Header (cùng xs với mọi hàng) ----
+            let head_row = egui::Rect::from_min_size(area.min, egui::vec2(total_w, HEADER_H));
+            for (i, h) in headers.iter().enumerate() {
+                let cell = cell_of(&head_row, i);
+                if matches!(i, 6 | 7 | 8) {
+                    painter.text(right(&cell), egui::Align2::RIGHT_CENTER, *h, font_head.clone(), text_color);
+                } else {
+                    painter.text(left(&cell), egui::Align2::LEFT_CENTER, *h, font_head.clone(), text_color);
                 }
-            });
-            // Separator spacing mặc định 6px của egui cũng tính vào pitch —
-            // spacing 0 để đường kẻ chỉ còn 1px (pitch hàng = 25 + 1).
-            ui.add(egui::Separator::default().spacing(0.0));
-            let dark = ui.visuals().dark_mode;
+            }
+            let sep_y = area.min.y + HEADER_H + 0.5;
+            painter.line_segment(
+                [egui::pos2(area.min.x, sep_y), egui::pos2(area.min.x + total_w, sep_y)],
+                egui::Stroke::new(1.0, sep_color),
+            );
+            // ---- Hàng dữ liệu ----
+            let pointer_pos = ui.input(|inp| inp.pointer.hover_pos());
+            let mut tooltip: Option<String> = None;
+            let mut tip_check = |cell: egui::Rect, text: String, tooltip: &mut Option<String>| {
+                if tooltip.is_none() {
+                    if let Some(p) = pointer_pos {
+                        if cell.contains(p) && !text.is_empty() {
+                            *tooltip = Some(text);
+                        }
+                    }
+                }
+            };
             for (idx, item) in self.items.iter().enumerate() {
+                let top = area.min.y + HEADER_H + 1.0 + idx as f32 * (ROW_H + 1.0);
+                let row = egui::Rect::from_min_size(egui::pos2(area.min.x, top), egui::vec2(total_w, ROW_H));
                 let is_final_error = item.outcome_category == "final_error";
                 let is_selected = self.selected == Some(idx);
                 let fill = if is_selected {
@@ -1823,124 +1875,137 @@ impl NhLogsApp {
                 } else {
                     Color32::TRANSPARENT
                 };
-                let row = egui::Frame::none().fill(fill).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        // 1. Thời gian — 1 dòng "07-12 20:37:01" như Web UI
-                        ui.allocate_ui_with_layout(egui::vec2(widths[0], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format::format_time_line(item.timestamp)).monospace().size(11.5));
-                        });
-                        // 2. Loại
-                        ui.allocate_ui_with_layout(egui::vec2(widths[1], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            chain_badge(ui, &item.request_type);
-                        });
-                        // 3. Client
-                        ui.allocate_ui_with_layout(egui::vec2(widths[2], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let full: &str = if item.client_label.is_empty() { &item.client_id } else { &item.client_label };
-                            let short = format::truncate_middle(full, 16, 7, 5);
-                            badge_ui(ui, &short, BadgeVariant::Info, full);
-                        });
-                        // 4. Model
-                        ui.allocate_ui_with_layout(egui::vec2(widths[3], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let m: &str = if item.model_id.is_empty() { "—" } else { &item.model_id };
-                            ui.add(egui::Label::new(RichText::new(m).monospace().size(11.0)).truncate())
-                                .on_hover_text(item.model_id.as_str());
-                        });
-                        // 5. Giao thức
-                        ui.allocate_ui_with_layout(egui::vec2(widths[4], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            match proto_badge_label(item) {
-                                Some(l) => {
-                                    let bridged = l.contains('→') && !l.ends_with("→—");
-                                    badge_ui(ui, &l, if bridged { BadgeVariant::Info } else { BadgeVariant::Neutral }, "");
-                                }
-                                None => {
-                                    ui.label("—");
-                                }
-                            }
-                        });
-                        // 6. Đường đi / Nguồn lỗi — 1 dòng: hops + chip sess +
-                        // badge lỗi + badge drift (như Web UI)
-                        ui.allocate_ui_with_layout(egui::vec2(widths[5], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            // Clip cứng theo ô: không phần tử nào trong ô
-                            // được sơn tràn sang cột/hàng khác (v0.1.7).
-                            ui.set_clip_rect(ui.max_rect());
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let hops = badge::parse_hops(&item.path_summary, is_final_error);
-                            let mut path_text = badge::path_display(&hops);
-                            if let Some(chip) = crate::models::session_limit_chip(item) {
-                                path_text.push_str("  ·  ");
-                                path_text.push_str(&chip);
-                            }
-                            let err_badge = badge::error_stage_badge(&item.outcome_category, item.status_code, item.final_error_class.as_deref(), &item.final_error_message);
-                            // Chừa chỗ cho badge lỗi/drift theo SỐ ĐO THẬT
-                            // của từng badge (bản cũ chừa cố định 150/92px
-                            // theo ước lượng — chỗ thì thừa chỗ thì thiếu,
-                            // chữ tràn cột là từ đây).
-                            let drift_label = if item.drift_count.unwrap_or(0) > 0 {
-                                Some(format!("⚠ Wire ({})", item.drift_count.unwrap_or(0)))
-                            } else {
-                                None
-                            };
-                            let mut reserve = 4.0f32;
-                            if let Some(b) = &err_badge {
-                                reserve += badge_width(ui, &b.label) + 5.0;
-                            }
-                            if let Some(dl) = &drift_label {
-                                reserve += badge_width(ui, dl) + 5.0;
-                            }
-                            let shown = elide_to_width(ui, &path_text, egui::FontId::proportional(12.0), (widths[5] - reserve).max(30.0));
-                            let mut text = RichText::new(shown).size(12.0);
-                            if is_final_error {
-                                text = text.color(if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xB9, 0x1C, 0x1C) });
-                            }
-                            ui.label(text).on_hover_text(if item.final_error_message.is_empty() {
-                                item.path_summary.clone()
-                            } else {
-                                format!("{}\n{}", item.path_summary, item.final_error_message)
-                            });
-                            if let Some(b) = &err_badge {
-                                badge_ui(ui, &b.label, b.variant, &b.title);
-                            }
-                            if let Some(dl) = &drift_label {
-                                badge_ui(ui, dl, BadgeVariant::Warning, "");
-                            }
-                        });
-                        // 7. Tokens / Cache — căn phải
-                        ui.allocate_ui_with_layout(egui::vec2(widths[6], ROW_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.set_clip_rect(ui.max_rect());
-                            let title = format!(
-                                "Input: {} · Output: {} · Cache: {}",
-                                format::format_number(item.input_tokens),
-                                format::format_number(item.output_tokens),
-                                format::format_number(item.cached_tokens)
-                            );
-                            ui.add(egui::Label::new(RichText::new(format::token_breakdown_text(item)).size(11.0)).truncate()).on_hover_text(title);
-                        });
-                        // 8. Độ trễ — căn phải, humanize như Web UI
-                        ui.allocate_ui_with_layout(egui::vec2(widths[7], ROW_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(format::format_duration_ms(item.latency_ms));
-                        });
-                        // 9. Chi phí — căn phải
-                        ui.allocate_ui_with_layout(egui::vec2(widths[8], ROW_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(format::format_vnd(item.cost_vnd));
-                        });
-                        // 10. Tags
-                        ui.allocate_ui_with_layout(egui::vec2(widths[9], ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_clip_rect(ui.max_rect());
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for t in &item.tags {
-                                badge_ui(ui, &t.tag, BadgeVariant::Neutral, "");
-                            }
-                        });
-                    });
-                });
-                let resp = row.response.interact(egui::Sense::click());
-                if is_selected {
-                    resp.scroll_to_me(Some(egui::Align::Center));
+                if fill != Color32::TRANSPARENT {
+                    painter.rect_filled(row, egui::Rounding::ZERO, fill);
                 }
+                let cy = row.center().y;
+                // 1. Thời gian
+                {
+                    let cell = cell_of(&row, 0);
+                    painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, format::format_time_line(item.timestamp), font_mono.clone(), text_color);
+                }
+                // 2. Loại (badge)
+                {
+                    let cell = cell_of(&row, 1);
+                    let v = badge::chain_variant(&item.request_type);
+                    let (bg, fg) = chain_colors(v, dark);
+                    badge_paint_at(&painter.with_clip_rect(cell), ui, egui::pos2(cell.min.x + PAD, cy), badge::chain_label(&item.request_type), bg, fg);
+                }
+                // 3. Client (badge)
+                {
+                    let cell = cell_of(&row, 2);
+                    let full: &str = if item.client_label.is_empty() { &item.client_id } else { &item.client_label };
+                    let short = format::truncate_middle(full, 16, 7, 5);
+                    let (bg, fg) = variant_colors(BadgeVariant::Info, dark);
+                    badge_paint_at(&painter.with_clip_rect(cell), ui, egui::pos2(cell.min.x + PAD, cy), &short, bg, fg);
+                    tip_check(cell, full.to_string(), &mut tooltip);
+                }
+                // 4. Model
+                {
+                    let cell = cell_of(&row, 3);
+                    let m: &str = if item.model_id.is_empty() { "—" } else { &item.model_id };
+                    let shown = elide_to_width(ui, m, font_mono_s.clone(), widths[3] - PAD * 2.0);
+                    painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, shown, font_mono_s.clone(), text_color);
+                    tip_check(cell, item.model_id.clone(), &mut tooltip);
+                }
+                // 5. Giao thức (badge)
+                {
+                    let cell = cell_of(&row, 4);
+                    match proto_badge_label(item) {
+                        Some(l) => {
+                            let bridged = l.contains('→') && !l.ends_with("→—");
+                            let (bg, fg) = variant_colors(if bridged { BadgeVariant::Info } else { BadgeVariant::Neutral }, dark);
+                            badge_paint_at(&painter.with_clip_rect(cell), ui, egui::pos2(cell.min.x + PAD, cy), &l, bg, fg);
+                        }
+                        None => {
+                            painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, "—", font_small.clone(), text_color);
+                        }
+                    }
+                }
+                // 6. Đường đi / Nguồn lỗi: [chữ ...][badge cố định]
+                {
+                    let cell = cell_of(&row, 5);
+                    let cp = painter.with_clip_rect(cell);
+                    let hops = badge::parse_hops(&item.path_summary, is_final_error);
+                    let mut path_text = badge::path_display(&hops);
+                    if let Some(chip) = crate::models::session_limit_chip(item) {
+                        path_text.push_str("  ·  ");
+                        path_text.push_str(&chip);
+                    }
+                    let err_badge = badge::error_stage_badge(&item.outcome_category, item.status_code, item.final_error_class.as_deref(), &item.final_error_message);
+                    let drift_label = if item.drift_count.unwrap_or(0) > 0 {
+                        Some(format!("⚠ Wire ({})", item.drift_count.unwrap_or(0)))
+                    } else {
+                        None
+                    };
+                    let text_zone = (widths[5] - PAD * 2.0 - BADGE_ZONE).max(50.0);
+                    let shown = elide_to_width(ui, &path_text, font_cell.clone(), text_zone);
+                    let color = if is_final_error {
+                        if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xB9, 0x1C, 0x1C) }
+                    } else {
+                        text_color
+                    };
+                    cp.text(left(&cell), egui::Align2::LEFT_CENTER, shown, font_cell.clone(), color);
+                    let mut bx = cell.min.x + PAD + text_zone + 8.0;
+                    if let Some(b) = &err_badge {
+                        let (bg, fg) = variant_colors(b.variant, dark);
+                        bx += badge_paint_at(&cp, ui, egui::pos2(bx, cy), &b.label, bg, fg) + 5.0;
+                    }
+                    if let Some(dl) = &drift_label {
+                        let (bg, fg) = variant_colors(BadgeVariant::Warning, dark);
+                        badge_paint_at(&cp, ui, egui::pos2(bx, cy), dl, bg, fg);
+                    }
+                    let tip = if item.final_error_message.is_empty() {
+                        item.path_summary.clone()
+                    } else {
+                        format!("{}\n{}", item.path_summary, item.final_error_message)
+                    };
+                    tip_check(cell, tip, &mut tooltip);
+                }
+                // 7. Tokens / Cache — căn phải
+                {
+                    let cell = cell_of(&row, 6);
+                    painter.with_clip_rect(cell).text(right(&cell), egui::Align2::RIGHT_CENTER, format::token_breakdown_text(item), font_small.clone(), text_color);
+                    tip_check(cell, format!("Input: {} · Output: {} · Cache: {}", format::format_number(item.input_tokens), format::format_number(item.output_tokens), format::format_number(item.cached_tokens)), &mut tooltip);
+                }
+                // 8. Độ trễ — căn phải
+                {
+                    let cell = cell_of(&row, 7);
+                    painter.with_clip_rect(cell).text(right(&cell), egui::Align2::RIGHT_CENTER, format::format_duration_ms(item.latency_ms), font_small.clone(), text_color);
+                }
+                // 9. Chi phí — căn phải
+                {
+                    let cell = cell_of(&row, 8);
+                    painter.with_clip_rect(cell).text(right(&cell), egui::Align2::RIGHT_CENTER, format::format_vnd(item.cost_vnd), font_small.clone(), text_color);
+                }
+                // 10. Tags (badge nối tiếp, clip ở mép ô)
+                {
+                    let cell = cell_of(&row, 9);
+                    let cp = painter.with_clip_rect(cell);
+                    let mut tx = cell.min.x + PAD;
+                    for t in &item.tags {
+                        let (bg, fg) = variant_colors(BadgeVariant::Neutral, dark);
+                        tx += badge_paint_at(&cp, ui, egui::pos2(tx, cy), &t.tag, bg, fg) + 4.0;
+                    }
+                }
+                // Tương tác hàng: click mở chi tiết, cuộn tới hàng chọn
+                let resp = ui.interact(row, egui::Id::new(("req-row", idx)), egui::Sense::click());
                 if resp.clicked() {
                     clicked = Some(idx);
                 }
-                ui.add(egui::Separator::default().spacing(0.0));
+                if is_selected {
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                }
+                let by = row.max.y + 0.5;
+                painter.line_segment(
+                    [egui::pos2(area.min.x, by), egui::pos2(area.min.x + total_w, by)],
+                    egui::Stroke::new(1.0, sep_color),
+                );
+            }
+            if let Some(tip) = tooltip {
+                egui::show_tooltip_at_pointer(ui.ctx(), egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("table-tip-layer")), egui::Id::new("table-tip"), |ui| {
+                    ui.label(tip);
+                });
             }
         });
         if let Some(idx) = clicked {
