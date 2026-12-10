@@ -63,6 +63,12 @@ pub struct Config {
     /// v0.1.13: chế độ thu nhỏ (chỉ 3 dòng log + nền trong suốt 65%).
     #[serde(default)]
     pub mini_mode: bool,
+    /// v0.1.16: token GitHub chỉ-đọc (fine-grained PAT, Contents:
+    /// Read-only, giới hạn repo nh-logs) để tự cập nhật từ Releases
+    /// của repo private. Chủ dán một lần trong Cấu hình; rỗng = tắt
+    /// kiểm tra cập nhật tự động.
+    #[serde(default)]
+    pub github_token: String,
 }
 
 fn default_since_preset() -> String {
@@ -111,6 +117,7 @@ impl Default for Config {
             win_w: None,
             win_h: None,
             mini_mode: false,
+            github_token: String::new(),
         }
     }
 }

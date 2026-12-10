@@ -17,6 +17,7 @@ mod format;
 mod icon;
 mod models;
 mod sse;
+mod update;
 mod toast;
 mod tray;
 mod wire;

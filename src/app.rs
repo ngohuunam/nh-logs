@@ -52,6 +52,21 @@ pub enum Msg {
         result: Result<Vec<u8>, String>,
     },
     Sse(SseMsg),
+    /// v0.1.16: kết quả kiểm tra cập nhật từ GitHub Releases.
+    UpdateCheck(Result<Option<crate::update::ReleaseInfo>, String>),
+    UpdateProgress(u8),
+    UpdateDownloaded(Result<std::path::PathBuf, String>),
+}
+
+/// Trạng thái nút Cập nhật trên topbar (v0.1.16).
+#[derive(Clone, PartialEq)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::update::ReleaseInfo),
+    Downloading(u8),
+    Failed(String),
 }
 
 const OUTCOMES: [(&str, &str); 5] = [
@@ -228,6 +243,12 @@ pub struct NhLogsApp {
     /// v0.1.9: đồng bộ state cần nhớ (bộ lọc/LIVE/hình học) xuống config.
     state_dirty: bool,
     last_state_save: Instant,
+    /// v0.1.16: tự cập nhật từ GitHub Releases.
+    update_state: UpdateState,
+    /// Kiểm tra lặng lẽ lúc mở app: chỉ hiện khi có bản mới, lỗi/
+    /// đã-mới-nhất thì im lặng về Idle.
+    update_quiet: bool,
+    update_checked_once: bool,
     // kênh
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -357,6 +378,9 @@ impl NhLogsApp {
             reveal_selected: false,
             mini_mode: saved_mini_mode,
             mini_applied: false,
+            update_state: UpdateState::Idle,
+            update_quiet: false,
+            update_checked_once: false,
             seen_page_ids: std::collections::HashSet::new(),
             toasted_ids: std::collections::HashSet::new(),
             suppress_diff_toast: true,
@@ -420,6 +444,68 @@ impl NhLogsApp {
                 ctx.request_repaint();
             }
         }
+    }
+
+    /// Kiểm tra bản mới trên GitHub Releases ở thread nền (v0.1.16).
+    /// quiet=true: kiểm tra tự động lúc mở app — chỉ nổi lên khi có
+    /// bản mới, còn lại im lặng.
+    fn start_update_check(&mut self, quiet: bool) {
+        if matches!(self.update_state, UpdateState::Checking | UpdateState::Downloading(_)) {
+            return;
+        }
+        if self.cfg.github_token.trim().is_empty() {
+            if !quiet {
+                self.update_state =
+                    UpdateState::Failed("Chưa có token GitHub — dán trong Cấu hình".to_string());
+                self.show_settings = true;
+            }
+            return;
+        }
+        self.update_quiet = quiet;
+        if !quiet {
+            self.update_state = UpdateState::Checking;
+        }
+        let tx = self.tx.clone();
+        let token = self.cfg.github_token.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateCheck(crate::update::check_latest(&token)));
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    /// Tải bản mới về rồi tự thay exe + khởi động lại (v0.1.16).
+    fn start_update_download(&mut self, info: crate::update::ReleaseInfo) {
+        self.update_state = UpdateState::Downloading(0);
+        crate::log::line(&format!("update: downloading {} ({} bytes)", info.tag, info.size));
+        let tx = self.tx.clone();
+        let token = self.cfg.github_token.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        std::thread::spawn(move || {
+            let result = crate::update::update_tmp_path().and_then(|dest| {
+                let tx2 = tx.clone();
+                let ctx2 = ctx_handle.clone();
+                crate::update::download(&token, &info.asset_url, &dest, move |pct| {
+                    let _ = tx2.send(Msg::UpdateProgress(pct));
+                    if let Ok(slot) = ctx2.lock() {
+                        if let Some(ctx) = slot.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                })
+                .map(|()| dest)
+            });
+            let _ = tx.send(Msg::UpdateDownloaded(result));
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     /// Tải /health + trang hiện tại (theo chế độ) ở thread nền.
@@ -1153,6 +1239,13 @@ impl eframe::App for NhLogsApp {
             }
         }
         self.sync_persisted_state(ctx);
+        // v0.1.16: frame đầu — dọn exe cũ còn sót sau cập nhật +
+        // kiểm tra bản mới lặng lẽ (chỉ nổi nút khi có bản mới).
+        if !self.update_checked_once {
+            self.update_checked_once = true;
+            crate::update::cleanup_old();
+            self.start_update_check(true);
+        }
         // theme: áp 1 lần ở frame đầu (auto/light/dark — SPEC §10/D7)
         if !self.theme_applied {
             self.theme_applied = true;
@@ -1253,6 +1346,49 @@ impl eframe::App for NhLogsApp {
                     self.health = None;
                     self.health_error = Some(e);
                 }
+                Msg::UpdateCheck(result) => {
+                    let quiet = self.update_quiet;
+                    self.update_quiet = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            crate::log::line(&format!("update: {} available", info.tag));
+                            self.update_state = UpdateState::Available(info);
+                        }
+                        Ok(None) => {
+                            self.update_state = if quiet {
+                                UpdateState::Idle
+                            } else {
+                                UpdateState::UpToDate
+                            };
+                        }
+                        Err(e) => {
+                            crate::log::line(&format!("update check failed: {e}"));
+                            self.update_state = if quiet {
+                                UpdateState::Idle
+                            } else {
+                                UpdateState::Failed(e)
+                            };
+                        }
+                    }
+                }
+                Msg::UpdateProgress(pct) => {
+                    if matches!(self.update_state, UpdateState::Downloading(_)) {
+                        self.update_state = UpdateState::Downloading(pct);
+                    }
+                }
+                Msg::UpdateDownloaded(result) => match result {
+                    Ok(path) => {
+                        crate::log::line("update: downloaded, applying + restart");
+                        if let Err(e) = crate::update::apply_and_restart(&path) {
+                            crate::log::line(&format!("update apply failed: {e}"));
+                            self.update_state = UpdateState::Failed(e);
+                        }
+                    }
+                    Err(e) => {
+                        crate::log::line(&format!("update download failed: {e}"));
+                        self.update_state = UpdateState::Failed(e);
+                    }
+                },
                 Msg::Logs(Ok(res)) => {
                     self.total = res.total;
                     self.summary = res.summary;
@@ -1841,6 +1977,55 @@ impl NhLogsApp {
                     .clicked()
                 {
                     self.set_mini(ctx, true);
+                }
+                // v0.1.16: nút Cập nhật — kiểm tra/tải/thay exe/khởi
+                // động lại, chủ không phải tải tay từ GitHub nữa.
+                match &self.update_state {
+                    UpdateState::Idle => {
+                        if ui
+                            .button("Cập nhật")
+                            .on_hover_text("Kiểm tra bản mới trên GitHub")
+                            .clicked()
+                        {
+                            self.start_update_check(false);
+                        }
+                    }
+                    UpdateState::Checking => {
+                        ui.add_enabled(false, egui::Button::new("Đang kiểm tra…"));
+                    }
+                    UpdateState::UpToDate => {
+                        if ui
+                            .button("Đã mới nhất ✓")
+                            .on_hover_text("Bấm để kiểm tra lại")
+                            .clicked()
+                        {
+                            self.start_update_check(false);
+                        }
+                    }
+                    UpdateState::Available(info) => {
+                        let info = info.clone();
+                        let label = format!("⬆ Có bản {} — cập nhật", info.tag);
+                        if ui
+                            .button(RichText::new(label).strong())
+                            .on_hover_text("Tải về, tự thay bản cũ và khởi động lại")
+                            .clicked()
+                        {
+                            self.start_update_download(info);
+                        }
+                    }
+                    UpdateState::Downloading(pct) => {
+                        ui.add_enabled(false, egui::Button::new(format!("Đang tải… {pct}%")));
+                    }
+                    UpdateState::Failed(e) => {
+                        let e = e.clone();
+                        if ui
+                            .button(RichText::new("Cập nhật lỗi").color(Color32::from_rgb(0xDC, 0x26, 0x26)))
+                            .on_hover_text(format!("{e}\nBấm để thử lại"))
+                            .clicked()
+                        {
+                            self.start_update_check(false);
+                        }
+                    }
                 }
             });
         });
@@ -3069,7 +3254,11 @@ impl NhLogsApp {
                     ui.label("Admin token");
                     ui.add(egui::TextEdit::singleline(&mut self.cfg.admin_token).desired_width(260.0).password(true));
                     ui.end_row();
+                    ui.label("Token GitHub (cập nhật)");
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.github_token).desired_width(260.0).password(true));
+                    ui.end_row();
                 });
+                ui.label(RichText::new("Token GitHub để nút Cập nhật tải bản mới từ repo private nh-logs. Tạo tại github.com → Settings → Developer settings → Fine-grained tokens: chỉ chọn repo nh-logs, quyền Contents: Read-only. Dán một lần rồi Lưu cấu hình.").size(11.0).color(ui.visuals().weak_text_color()));
                 ui.label(RichText::new("Admin token hiện CHƯA được gửi đi — cách backend trích token (T-AUTH-2) chưa verify; app chỉ chạy khi daemon không đặt NH_ADMIN_TOKEN.").size(11.0).color(ui.visuals().weak_text_color()));
                 ui.checkbox(&mut self.cfg.toast_on_final_error, "Toast khi có request lỗi cuối (final_error)");
                 ui.checkbox(&mut self.cfg.start_in_tray, "Khởi động ẩn trong tray (chỉ Windows)");
