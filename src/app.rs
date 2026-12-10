@@ -204,6 +204,13 @@ pub struct NhLogsApp {
     /// phục vị trí/kích thước, và sync hình học phải bỏ qua trạng thái
     /// sinh này kẻo ghi đè hình học đã nhớ bằng (-32000,-32000)/1×1.
     offscreen_start: bool,
+    /// v0.1.14: yêu cầu "đưa hàng chọn vào tầm mắt" CHỈ trong đúng
+    /// một frame — đặt bởi điều hướng phím ↑/↓. Bản cũ gọi
+    /// scroll_to_me MỖI frame cho hàng đang chọn: hễ đã bấm vào một
+    /// hàng (chọn còn giữ sau khi đóng panel) là cuộn chuột bị kéo
+    /// ngược về hàng đó mãi — chủ báo 2026-12-10 16:12 "cuộn xuống
+    /// 1 lúc chương trình tự cuộn lại lên đầu, ko xem đc row dưới".
+    reveal_selected: bool,
     /// v0.1.13: chế độ thu nhỏ — cửa sổ chỉ còn header + 3 dòng log đầu
     /// tiên, nền trong suốt 65% (opacity 0.65 qua Win32 layered window).
     mini_mode: bool,
@@ -347,6 +354,7 @@ impl NhLogsApp {
             theme_applied: false,
             started_hidden: false,
             offscreen_start,
+            reveal_selected: false,
             mini_mode: saved_mini_mode,
             mini_applied: false,
             seen_page_ids: std::collections::HashSet::new(),
@@ -1720,9 +1728,11 @@ impl NhLogsApp {
             let cur = self.selected.unwrap_or(0);
             if down {
                 self.selected = Some((cur + 1).min(self.items.len() - 1));
+                self.reveal_selected = true;
             }
             if up {
                 self.selected = Some(cur.saturating_sub(1));
+                self.reveal_selected = true;
             }
             if enter {
                 if let Some(it) = self.items.get(cur) {
@@ -2330,7 +2340,7 @@ impl NhLogsApp {
                 if resp.clicked() {
                     clicked = Some(idx);
                 }
-                if is_selected {
+                if is_selected && self.reveal_selected {
                     resp.scroll_to_me(Some(egui::Align::Center));
                 }
                 let by = row.max.y + 0.5;
@@ -2340,11 +2350,55 @@ impl NhLogsApp {
                 );
             }
             if let Some(tip) = tooltip {
-                egui::show_tooltip_at_pointer(ui.ctx(), egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("table-tip-layer")), egui::Id::new("table-tip"), |ui| {
-                    ui.label(tip);
-                });
+                // v0.1.14: tooltip TỰ SƠN bằng painter — KHÔNG dùng
+                // show_tooltip_at_pointer nữa. Bản cũ dùng MỘT id
+                // "table-tip" cho mọi ô: Area của egui nhớ kích thước
+                // tooltip trước theo id, label lại wrap theo đúng bề
+                // rộng nhớ đó → một lần hover sát mép phải màn hình
+                // (vùng trống còn ~30px) là mọi tooltip về sau bị kẹt
+                // ở bề rộng ~55px, chữ wrap từng ký tự thành cột dọc
+                // (chủ chụp ảnh gửi 2026-12-10 16:19). Tự sơn: đo chữ
+                // bằng font thật, wrap tối đa 520px, lật phía khi chạm
+                // mép màn hình — không còn vòng lặp kích thước nào.
+                if let Some(p) = pointer_pos {
+                    let screen = ui.ctx().screen_rect();
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::new("table-tip-layer"),
+                    ));
+                    let galley = painter.layout(
+                        tip,
+                        egui::FontId::proportional(12.0),
+                        text_color,
+                        520.0,
+                    );
+                    let pad = egui::vec2(8.0, 6.0);
+                    let size = galley.size() + pad * 2.0;
+                    let mut origin = p + egui::vec2(14.0, 18.0);
+                    if origin.x + size.x > screen.max.x - 4.0 {
+                        origin.x = (p.x - size.x - 6.0).max(screen.min.x + 4.0);
+                    }
+                    if origin.y + size.y > screen.max.y - 4.0 {
+                        origin.y = (p.y - size.y - 8.0).max(screen.min.y + 4.0);
+                    }
+                    let rect = egui::Rect::from_min_size(origin, size);
+                    let visuals = ui.visuals();
+                    painter.rect_filled(
+                        rect,
+                        egui::Rounding::same(6.0),
+                        visuals.window_fill(),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        egui::Rounding::same(6.0),
+                        visuals.window_stroke(),
+                    );
+                    painter.galley(origin + pad, galley, text_color);
+                }
             }
         });
+        // Cờ reveal chỉ sống đúng một frame render (v0.1.14).
+        self.reveal_selected = false;
         if let Some(idx) = clicked.filter(|_| !self.mini_mode) {
             self.selected = Some(idx);
             if let Some(it) = self.items.get(idx) {

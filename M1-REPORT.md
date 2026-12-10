@@ -530,3 +530,27 @@ trúc", không vá triệu chứng.
 - Chủ bắt lỗi thiết kế tận gốc 2026-12-09 23:08: "toast này sao nằm trong cửa sổ chương trình à??? vậy toast làm gì" — ĐÚNG: toast là thẻ vẽ trong cửa sổ chính (lệch đã ghi nhận từ M4) thì app ở tray/bị cửa sổ khác che = không thấy gì; đó cũng là lời giải thích hợp nhất cho phàn nàn "không thấy toast" ở §26 (kể cả khi đường SSE hoàn hảo).
 - Làm lại: toast là viewport phụ của egui (show_viewport_immediate) — cửa sổ thật riêng: không trang trí, always-on-top, with_active(false) (không cướp focus), neo góc phải-dưới của màn hình chính theo monitor_size, kích thước theo số thẻ. Bấm thẻ = hiện cửa sổ chính bằng Win32 (kể cả đang ở tray) + mở chi tiết; bấm × = chỉ tắt (giữ sửa §26.1). ToastCard thêm mốc `created`, thẻ TỰ HẾT HẠN sau 10 giây (đúng chất toast; trước đây thẻ nằm chờ bấm tắt vô hạn), app hẹn frame 500ms khi còn toast để hết hạn đúng giờ kể cả cửa sổ chính đang rảnh. render_toasts cũ (trong cửa sổ) bị xoá hẳn; cửa sổ toast được gọi ngay sau handle_keys nên chạy ở mọi chế độ kể cả mini.
 - Kiểm chứng đầu-cuối tại VM (Xvfb, stub phát final_error qua SSE): ảnh 1 — thẻ toast hiện ở góc phải-dưới của MÀN HÌNH (tràn ra ngoài cả biên cửa sổ chính 1440px, neo theo màn 1600×900), cửa sổ chính không chứa thẻ nào; ảnh 2 chụp sau 11s — cửa sổ toast đã tự đóng, SSE LIVE xanh (shots/v0213-smoke-toastwin-1.png, v0213-smoke-toastwin-2-expired.png). cargo test 62/62, self-test OK, windows-gnu check 0 lỗi. Hành vi always-on-top/focus trên Windows thật vẫn là phần chủ xác nhận ở bản phát hành.
+
+## 27. Phát hành v0.1.13 (2026-12-10)
+- Chủ duyệt "Cắt v0.1.13 luôn" 2026-12-10 00:24 +07 (sau khi làm rõ ảnh test toast ≠ ảnh mini; bề ngang mini giữ nguyên theo cửa sổ, chủ không yêu cầu thu hẹp thêm).
+- Push qua Git Data API: base 1dcc0fc (v0.1.12) → tree 9440d473 → commit e9fee8ae; main + tag v0.1.13 cùng trỏ tới đó. Files: Cargo.lock, Cargo.toml, M1-REPORT.md, src/app.rs, src/config.rs, src/tray.rs.
+- CI: completed/success (poll try 8). Release: https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.13 — asset nh-logs-v0.1.13-windows-x64.exe, 4.013.056 bytes.
+- Nội dung bản: mini mode v2 (§25, §25.1, §25.2), toast cửa sổ riêng + hết hạn 10s (§26.2), toast dự phòng từ diff trang 1 + log chẩn đoán (§26), sửa nút × toast (§26.1).
+- Chờ chủ xác nhận runtime trên Windows thật: (1) mini — dải chỉ 3 hàng, trong suốt 65% (log `window opacity 0.65 -> set ok=1` ×3), kéo để di chuyển, double-click/F9 bung ra; (2) toast — cửa sổ riêng nổi góc màn hình khi có lỗi cuối, kể cả app ở tray; log `sse final_error...`/`toast: single|summary...` cho biết đường nào bắn; (3) nút × toast chỉ tắt; (4) các điểm treo cũ: X thu tray, chớp khởi động, cột Đường đi đủ chữ, bảng đứng yên khi có record mới.
+
+## 28. v0.1.14 — sửa tooltip dọc + cuộn bị kéo ngược (2026-12-10)
+Hai lỗi chủ bắt trên bản v0.1.13 chạy thật, đều tái hiện được tại VM bằng xdotool (điều khiển chuột thật vào app dưới Xvfb — bộ công cụ dựng ở ~/workspace/tools/xdotool/):
+
+### 28.1 Tooltip bảng bị kẹt thành cột dọc (chủ chụp 16:19)
+- Triệu chứng: hover ô Đường đi, tooltip chứa đường đi đầy đủ hiện thành một dải hẹp ~55px, chữ wrap từng ký tự ("XIN/G-/5 (5xx) -> ...") kéo dài qua nhiều hàng.
+- Gốc rễ: tooltip cũ dùng `egui::show_tooltip_at_pointer` với MỘT id chung "table-tip" cho mọi ô. Area của egui nhớ kích thước tooltip lần trước theo id đó, còn Label thì wrap theo đúng bề rộng đang nhớ — vòng lặp tự khố: một lần hover ô sát mép phải màn hình (vùng trống còn ~30px) làm kích thước nhớ tụt xuống ~55px, từ đó MỌI tooltip đều wrap ở 55px và không bao giờ phình lại được.
+- Sửa: bỏ hẳn show_tooltip_at_pointer cho bảng; tooltip TỰ SƠN bằng layer painter (như mọi thứ khác trong bảng từ v0.1.8): đo galley bằng font thật với wrap tối đa 520px, vẽ nền popup + viền theo visuals, neo dưới-phải con trỏ, lật phía khi chạm mép màn hình. Không còn trạng thái kích thước nào để kẹt.
+- Kiểm chứng: hover ô Đường đi (kể cả sau khi hover ô Tokens sát phải trước) — tooltip hiện đúng bề rộng tự nhiên, 2 dòng gọn (shots/v0214-verify-tooltip-crop.png, v0214-s2-tooltip-crop.png).
+
+### 28.2 Cuộn chuột bị kéo ngược lên đầu (chủ báo 16:12)
+- Triệu chứng: cuộn xuống xem các row dưới, "1 lúc" sau chương trình tự cuộn lại lên đầu, không xem được row dưới.
+- Tái hiện tại VM (stub 60 dòng, page 50): click 1 hàng → đóng panel → cuộn 12 nấc. Bản cũ: view chỉ xuống được vài hàng rồi đứng yên quanh hàng đã chọn (16:09:12) dù đã cuộn 12 nấc (~900px). Không click hàng nào trước thì cuộn bình thường — khớp thói quen dùng thật của chủ (hay bấm xem chi tiết rồi cuộn tiếp).
+- Gốc rễ: trong render_table, hàng đang chọn được gọi `resp.scroll_to_me(Some(Center))` ở MỌI frame. Ý định gốc là "đưa hàng chọn vào tầm mắt" khi điều hướng bằng phím, nhưng viết thành neo vĩnh viễn: chừng nào còn một hàng đang chọn (chọn không bị xoá khi đóng panel), mọi cố gắng cuộn đều bị kéo ngược về hàng đó — hàng chọn thường ở gần đầu trang nên nhìn như "tự cuộn lên đầu".
+- Sửa: cờ `reveal_selected` — chỉ phím ↑/↓ mới đặt cờ, render_table tiêu thụ cờ trong đúng một frame rồi xoá. Click chuột không đặt cờ (hàng đã ngay dưới con trỏ), tải lại dữ liệu không đặt cờ.
+- Kiểm chứng: cùng kịch bản tái hiện sau khi sửa — view nằm sâu ở các dòng 14:xx (cách đầu ~35 dòng) và đứng yên sau 3,5s (diff pixel vùng bảng = None; shots/v0214-s3-scrolled-crop.png). cargo test 62/62, self-test OK, windows-gnu check 0 lỗi.
+- Hạ tầng test kèm theo: stub thêm biến môi trường STUB_ITEMS=N nhân bản dòng phục vụ test cuộn (mặc định giữ nguyên 5 dòng cho self-test).
