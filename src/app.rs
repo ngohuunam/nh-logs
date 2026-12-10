@@ -1201,6 +1201,14 @@ impl eframe::App for NhLogsApp {
         // bật nữa.
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // v0.1.15: ẩn bằng Win32 thô là đường chính — lệnh
+            // Visible(false) của egui bị winit nuốt khi cache cờ
+            // VISIBLE của nó lệch thực tế (cửa sổ hiện bằng
+            // ShowWindow thô ở tray Show nên cache vẫn "ẩn", diff
+            // rỗng → không SW_HIDE; gốc rễ đã đọc từ source winit
+            // 0.30.13 window_state.rs). Vẫn gửi Visible(false) để
+            // cache khớp trạng thái ẩn sau khi đã ẩn thô.
+            crate::tray::hide_main_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.window_hidden = true;
             crate::log::line("window hidden (close -> tray)");
@@ -1582,11 +1590,15 @@ impl NhLogsApp {
                     crate::log::line("window restored from off-screen start");
                 }
                 self.window_hidden = false;
-                // v0.1.7: cửa sổ đã được hiện bởi Win32 ở thread pump —
-                // KHÔNG gửi lại Visible/Minimized ở đây (hai hệ cùng điều
-                // khiển hiển thị trong một lần mở là nghi phạm chớp tắt
-                // lần mở đầu). egui tự đồng bộ trạng thái hiển thị từ
-                // winit mỗi frame. Chỉ lấy focus.
+                // v0.1.15: gửi Visible(true) để đồng bộ lại cache cờ
+                // VISIBLE của winit với thực tế (cửa sổ vừa được hiện
+                // bằng ShowWindow thô ở pump). Giả định cũ v0.1.7
+                // "egui tự đồng bộ trạng thái hiển thị từ winit mỗi
+                // frame" là SAI — winit không đọc lại thực tế, cache
+                // lệch khiến lệnh ẩn sau đó thành no-op (gốc rễ lỗi
+                // bấm X không ẩn). Visible(true) trên cửa sổ đang
+                // hiện là ShowWindow(SW_SHOW) thừa, không chớp.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 crate::log::line("window shown (tray Show)");
             }
@@ -1599,6 +1611,8 @@ impl NhLogsApp {
                     crate::log::line("window restored from off-screen start");
                 }
                 self.window_hidden = false;
+                // Đồng bộ cache VISIBLE của winit (xem TrayAction::Show).
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 crate::log::line("window shown (tray OnlyErrors)");
                 if self.outcome != "final_error" {

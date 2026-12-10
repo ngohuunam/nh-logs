@@ -554,3 +554,24 @@ Hai lỗi chủ bắt trên bản v0.1.13 chạy thật, đều tái hiện đư
 - Sửa: cờ `reveal_selected` — chỉ phím ↑/↓ mới đặt cờ, render_table tiêu thụ cờ trong đúng một frame rồi xoá. Click chuột không đặt cờ (hàng đã ngay dưới con trỏ), tải lại dữ liệu không đặt cờ.
 - Kiểm chứng: cùng kịch bản tái hiện sau khi sửa — view nằm sâu ở các dòng 14:xx (cách đầu ~35 dòng) và đứng yên sau 3,5s (diff pixel vùng bảng = None; shots/v0214-s3-scrolled-crop.png). cargo test 62/62, self-test OK, windows-gnu check 0 lỗi.
 - Hạ tầng test kèm theo: stub thêm biến môi trường STUB_ITEMS=N nhân bản dòng phục vụ test cuộn (mặc định giữ nguyên 5 dòng cho self-test).
+
+### 28.3 Phát hành v0.1.14 (2026-12-10)
+Chủ duyệt cắt 16:30. Push qua Git Data API: base v0.1.13 `e9fee8a`, tree `a9dd958b`, commit `4cd043e2619a171f890247e4402bfa9c8cbf92ae`; main + tag v0.1.14 cùng trỏ tới đó. CI completed/success (poll try 8). Release: https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.14 — asset `nh-logs-v0.1.14-windows-x64.exe`, 4.014.080 bytes. Chờ chủ xác nhận runtime: tooltip ô Đường đi/Tokens hiện đủ rộng, cuộn xuống xem các row dưới không bị kéo ngược sau khi đã bấm chọn một hàng.
+
+## 29. v0.1.15 — nút X không ẩn: gốc rễ là cache cờ VISIBLE của winit (2026-12-10)
+Chủ báo 19:28 bấm X không tắt/không ẩn/không thu tray (bản v0.1.14, 1 icon tray, đúng version). Log chủ gửi 21:16–21:19 phân xử dứt điểm:
+- Tray Show chạy (win32 show OK, restored from off-screen start, shown).
+- Bấm X 6 lần: cả 6 lần chỉ có dòng `window hidden (close -> tray)` của handler egui — KHÔNG một dòng `win32 subclass:` nào. Tức (a) subclass comctl32 không chặn được message nào, và (b) handler egui có chạy, có gửi Visible(false), mà cửa sổ không ẩn.
+- Kèm theo: mini mode ON/OFF qua tray chạy, `window opacity 0.65 -> set ok=1` — **transparency 65% đã xác nhận chạy trên Windows thật của chủ** (điểm treo từ v0.1.13 khép lại).
+
+### Gốc rễ (b) — đọc tận source winit 0.30.13
+`Window::set_visible` đi qua `WindowState::set_window_flags` (platform_impl/windows/window_state.rs:187): tính `diff = old_flags ^ new_flags`, **diff rỗng thì return, không gọi ShowWindow**. Cờ VISIBLE trong cache của winit lệch thực tế vì app hiện cửa sổ bằng ShowWindow thô ở thread pump (tray Show) — cache vẫn "ẩn" trong khi cửa sổ đang hiện → lệnh Visible(false) khi bấm X cho diff rỗng → no-op vĩnh viễn. Chuỗi lệch: tạo ẩn (cache ẩn) → post_rendering set_visible(true) (cache hiện) → watcher SW_HIDE thô → frame đầu Visible(false) (cache ẩn, khớp) → tray Show thô (hiện thật, cache ẩn — LỆCH) → X: Visible(false) no-op. Giả định v0.1.7 "egui tự đồng bộ trạng thái hiển thị từ winit mỗi frame" là sai: winit không bao giờ đọc lại thực tế.
+### Gốc rễ (a)
+Không xác định được ok=0 hay gắn nhầm (log chủ dán thiếu dòng install), nhưng hành vi chứng minh proc không nằm trong chuỗi message. Không giữ cơ chế không kiểm chứng được nữa.
+
+### Sửa v0.1.15
+1. **Ẩn cũng đi đường thô như hiện**: `tray::hide_main_window()` (find_main_hwnd + ShowWindow(SW_HIDE) + log `win32 hide: ...`). Handler egui khi close_requested: CancelClose + hide thô + Visible(false) (giữ để cache khớp). Handler này đã chứng minh nhận đủ mọi cú bấm X trong log chủ.
+2. **Đồng bộ cache khi hiện**: TrayAction::Show/OnlyErrors gửi thêm Visible(true) — trên cửa sổ đang hiện chỉ là ShowWindow(SW_SHOW) thừa, không chớp, nhưng cache về "hiện" nên cả lệnh ẩn egui sau đó cũng ăn.
+3. **Subclass đổi cơ chế**: bỏ comctl32 SetWindowSubclass, thay bằng tráo window proc cổ điển SetWindowLongPtrW (user32 thuần) + CallWindowProcW chuyển tiếp cho proc gốc winit; installer đọc lại GWLP_WNDPROC và log `close subclass install (longptr): hwnd=... prev=... verified=0/1` — gắn xong là có bằng chứng proc nằm trên cửa sổ.
+Hai đường ẩn độc lập (subclass chặn từ SC_CLOSE, handler egui ẩn thô), cả hai đều kết thúc bằng SW_HIDE thô không qua cache winit.
+Kiểm chứng tại VM: build sạch, cargo test 62/62, windows-gnu check 0 lỗi, self-test OK. Runtime Windows chờ chủ: bấm X phải ẩn xuống tray ngay; log phân xử: `win32 subclass: close -> hidden to tray` (đường subclass ăn) hoặc `win32 hide: ShowWindow SW_HIDE` + `window hidden (close -> tray)` (đường handler ăn) — đường nào cũng được, miễn cửa sổ ẩn.

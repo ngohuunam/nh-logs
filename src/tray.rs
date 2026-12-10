@@ -75,6 +75,27 @@ pub fn show_main_window() -> bool {
     }
 }
 
+/// Ẩn cửa sổ chính xuống tray bằng Win32 trực tiếp (SW_HIDE) — đường
+/// ẩn CHÍNH từ v0.1.15. Lý do không trông cậy ViewportCommand::
+/// Visible(false) nữa: winit 0.30 áp thay đổi hiển thị theo DIFF của
+/// cờ VISIBLE nó tự cache (window_state.rs set_window_flags/
+/// apply_diff — diff rỗng thì return, không gọi ShowWindow). Cửa sổ
+/// được hiện bằng ShowWindow thô ở thread pump (tray Show) nên cache
+/// của winit vẫn là "ẩn" trong khi cửa sổ đang hiện thật → lệnh
+/// Visible(false) của egui thành no-op vĩnh viễn: bấm X không ẩn
+/// được nữa (log chủ gửi 2026-12-10 21:16, handler chạy 4 lần, cửa
+/// sổ đứng nguyên). Ẩn cũng phải đi đường thô như hiện.
+pub fn hide_main_window() -> bool {
+    #[cfg(windows)]
+    {
+        imp::win32_hide_main_window()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn action_for_id(id: &str) -> Option<TrayAction> {
     match id {
         ID_SHOW => Some(TrayAction::Show),
@@ -174,16 +195,29 @@ mod imp {
     // qua DefSubclassProc như bình thường. Thoát thật không qua WM_CLOSE
     // (Quit của pump = process::exit, nút Thoát của app =
     // ViewportCommand::Close + exit) nên không bị chặn nhầm.
-    #[link(name = "comctl32")]
+    // v0.1.15: bỏ comctl32 SetWindowSubclass — trên máy chủ nó không
+    // chặn được cú bấm X nào (log 2026-12-10: handler egui vẫn nhận
+    // close_requested, không một dòng subclass nào xuất hiện) mà
+    // không rõ ok=0 hay gắn nhầm. Thay bằng tráo window proc cổ điển
+    // SetWindowLongPtrW (user32 thuần, không phụ thuộc manifest/
+    // comctl32 v6): proc của mình chạy trước, message không liên
+    // quan chuyển tiếp cho proc gốc của winit qua CallWindowProcW.
+    #[link(name = "user32")]
     extern "system" {
-        fn SetWindowSubclass(
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn CallWindowProcW(
+            prev: isize,
             hwnd: isize,
-            proc: unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize,
-            uid: usize,
-            refdata: usize,
-        ) -> i32;
-        fn DefSubclassProc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
     }
+
+    const GWLP_WNDPROC: i32 = -4;
+    /// Proc gốc của winit, lưu lại để chuyển tiếp mọi message khác.
+    static ORIG_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
     const WM_CLOSE: u32 = 0x0010;
     const WM_SYSCOMMAND: u32 = 0x0112;
@@ -197,8 +231,6 @@ mod imp {
         msg: u32,
         wparam: usize,
         lparam: isize,
-        _uid: usize,
-        _refdata: usize,
     ) -> isize {
         // WM_CLOSE là đường chuẩn, nhưng cú bấm X đi qua WM_SYSCOMMAND/
         // SC_CLOSE TRƯỚC và chỉ thành WM_CLOSE nếu window proc gốc gọi
@@ -227,7 +259,13 @@ mod imp {
             }
             return 0;
         }
-        DefSubclassProc(hwnd, msg, wparam, lparam)
+        CallWindowProcW(
+            ORIG_PROC.load(std::sync::atomic::Ordering::SeqCst),
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+        )
     }
 
     /// Tìm HWND cửa sổ chính (tiêu đề "NH Logs" + khớp PID), 0 nếu chưa có.
@@ -299,8 +337,17 @@ mod imp {
             for _ in 0..500 {
                 let hwnd = find_main_hwnd();
                 if hwnd != 0 {
-                    let ok = unsafe { SetWindowSubclass(hwnd, close_subclass_proc, 1, 0) };
-                    crate::log::line(&format!("close subclass install: hwnd={hwnd} ok={ok}"));
+                    let mine = close_subclass_proc as usize as isize;
+                    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, mine) };
+                    ORIG_PROC.store(prev, std::sync::atomic::Ordering::SeqCst);
+                    // Đọc lại để chứng minh proc của mình thật sự nằm
+                    // trên cửa sổ (bài học v0.1.10–0.1.14: gắn mà
+                    // không kiểm chứng thì hỏng cũng không biết).
+                    let now = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+                    crate::log::line(&format!(
+                        "close subclass install (longptr): hwnd={hwnd} prev={prev} verified={}",
+                        (now == mine) as i32
+                    ));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -388,6 +435,21 @@ mod imp {
             SetForegroundWindow(hwnd);
         }
         crate::log::line(&format!("win32 show: ShowWindow OK hwnd={hwnd}"));
+        true
+    }
+
+    /// Ẩn cửa sổ chính bằng ShowWindow(SW_HIDE) thô — đối xứng với
+    /// win32_show_main_window, không qua cache cờ hiển thị của winit
+    /// (xem ghi chú ở hide_main_window). Trả true nếu đã gọi được
+    /// SW_HIDE đúng cửa sổ.
+    pub(super) fn win32_hide_main_window() -> bool {
+        let hwnd = find_main_hwnd();
+        if hwnd == 0 {
+            crate::log::line("win32 hide: window not found");
+            return false;
+        }
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        crate::log::line(&format!("win32 hide: ShowWindow SW_HIDE hwnd={hwnd}"));
         true
     }
 
