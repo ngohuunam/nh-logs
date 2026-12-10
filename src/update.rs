@@ -58,7 +58,10 @@ fn client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
 /// Ok(None) = đã mới nhất, Err = lỗi mạng/token (chuỗi để hiện cho chủ).
 pub fn check_latest(token: &str) -> Result<Option<ReleaseInfo>, String> {
     if token.trim().is_empty() {
-        return Err("Chưa có token GitHub — dán trong Cấu hình".to_string());
+        return Err(
+            "Chưa có token GitHub — dán vào ô 'Token GitHub (cập nhật)' trong Cấu hình"
+                .to_string(),
+        );
     }
     let resp = client(15)?
         .get(LATEST_URL)
@@ -72,6 +75,14 @@ pub fn check_latest(token: &str) -> Result<Option<ReleaseInfo>, String> {
             "GitHub từ chối token (HTTP {}) — kiểm tra token trong Cấu hình",
             status.as_u16()
         ));
+    }
+    if status.as_u16() == 404 {
+        // GitHub giấu repo private bằng 404 khi token không có quyền
+        // vào repo đó — nói rõ để chủ sửa đúng chỗ.
+        return Err(
+            "GitHub trả HTTP 404 — token chưa có quyền vào repo nh-logs (kiểm tra Repository access chọn nh-logs + Contents: Read-only)"
+                .to_string(),
+        );
     }
     if !status.is_success() {
         return Err(format!("GitHub trả HTTP {}", status.as_u16()));

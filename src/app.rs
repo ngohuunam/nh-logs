@@ -245,6 +245,10 @@ pub struct NhLogsApp {
     last_state_save: Instant,
     /// v0.1.16: tự cập nhật từ GitHub Releases.
     update_state: UpdateState,
+    /// Token GitHub đã lưu xuống đĩa gần nhất — ô nhập đổi là tự lưu
+    /// ngay, không bắt chủ nhớ bấm Lưu (v0.1.17, sau vụ dán token
+    /// xong app vẫn báo chưa có token).
+    saved_github_token: String,
     /// Kiểm tra lặng lẽ lúc mở app: chỉ hiện khi có bản mới, lỗi/
     /// đã-mới-nhất thì im lặng về Idle.
     update_quiet: bool,
@@ -379,6 +383,7 @@ impl NhLogsApp {
             mini_mode: saved_mini_mode,
             mini_applied: false,
             update_state: UpdateState::Idle,
+            saved_github_token: String::new(),
             update_quiet: false,
             update_checked_once: false,
             seen_page_ids: std::collections::HashSet::new(),
@@ -455,8 +460,10 @@ impl NhLogsApp {
         }
         if self.cfg.github_token.trim().is_empty() {
             if !quiet {
-                self.update_state =
-                    UpdateState::Failed("Chưa có token GitHub — dán trong Cấu hình".to_string());
+                self.update_state = UpdateState::Failed(
+                    "Chưa có token GitHub — dán vào ô 'Token GitHub (cập nhật)' trong Cấu hình"
+                        .to_string(),
+                );
                 self.show_settings = true;
             }
             return;
@@ -1243,6 +1250,7 @@ impl eframe::App for NhLogsApp {
         // kiểm tra bản mới lặng lẽ (chỉ nổi nút khi có bản mới).
         if !self.update_checked_once {
             self.update_checked_once = true;
+            self.saved_github_token = self.cfg.github_token.clone();
             crate::update::cleanup_old();
             self.start_update_check(true);
         }
@@ -3251,15 +3259,19 @@ impl NhLogsApp {
                             }
                         });
                     ui.end_row();
-                    ui.label("Admin token");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.admin_token).desired_width(260.0).password(true));
-                    ui.end_row();
                     ui.label("Token GitHub (cập nhật)");
                     ui.add(egui::TextEdit::singleline(&mut self.cfg.github_token).desired_width(260.0).password(true));
                     ui.end_row();
                 });
-                ui.label(RichText::new("Token GitHub để nút Cập nhật tải bản mới từ repo private nh-logs. Tạo tại github.com → Settings → Developer settings → Fine-grained tokens: chỉ chọn repo nh-logs, quyền Contents: Read-only. Dán một lần rồi Lưu cấu hình.").size(11.0).color(ui.visuals().weak_text_color()));
-                ui.label(RichText::new("Admin token hiện CHƯA được gửi đi — cách backend trích token (T-AUTH-2) chưa verify; app chỉ chạy khi daemon không đặt NH_ADMIN_TOKEN.").size(11.0).color(ui.visuals().weak_text_color()));
+                ui.label(RichText::new("Token GitHub để nút Cập nhật tải bản mới từ repo private nh-logs. Tạo tại github.com → Settings → Developer settings → Fine-grained tokens: chỉ chọn repo nh-logs, quyền Contents: Read-only. Dán vào là tự lưu, không cần bấm Lưu.").size(11.0).color(ui.visuals().weak_text_color()));
+                if self.cfg.github_token != self.saved_github_token {
+                    self.saved_github_token = self.cfg.github_token.clone();
+                    let _ = crate::config::save(&self.cfg);
+                    crate::log::line("github token saved from settings");
+                    if matches!(self.update_state, UpdateState::Failed(_)) {
+                        self.update_state = UpdateState::Idle;
+                    }
+                }
                 ui.checkbox(&mut self.cfg.toast_on_final_error, "Toast khi có request lỗi cuối (final_error)");
                 ui.checkbox(&mut self.cfg.start_in_tray, "Khởi động ẩn trong tray (chỉ Windows)");
                 ui.label(RichText::new(format!(
