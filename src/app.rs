@@ -201,6 +201,11 @@ pub struct NhLogsApp {
     // toast
     grouper: ToastGrouper,
     toasts: Vec<ToastCard>,
+    /// v0.1.18: cửa sổ toast tồn tại thường trực ở trạng thái ẩn,
+    /// có lỗi mới hiện lên — không tạo/huỷ cửa sổ theo từng toast nữa
+    /// (mỗi lần tạo mới, Windows vẽ một nhịp cửa sổ to giữa màn hình
+    /// rồi mới thu về góc; chủ phàn nàn 2026-12-11).
+    toast_visible: bool,
     next_toast_id: u64,
     // native
     tray: Option<TrayHandle>,
@@ -369,6 +374,7 @@ impl NhLogsApp {
             last_poll_at: Instant::now(),
             grouper: ToastGrouper::new(),
             toasts: Vec::new(),
+            toast_visible: false,
             next_toast_id: 1,
             tray,
             tray_tooltip_cache: String::new(),
@@ -3138,12 +3144,17 @@ impl NhLogsApp {
         let now = Instant::now();
         self.toasts
             .retain(|c| now.duration_since(c.created) < Duration::from_secs(10));
-        if self.toasts.is_empty() {
-            return;
-        }
+        // v0.1.18: viewport toast được show MỖI frame để tồn tại thường
+        // trực; builder luôn visible=false (tạo ẩn ngay từ đầu) và việc
+        // hiện/ẩn đi qua ViewportCommand::Visible. Bản cũ chỉ show khi
+        // có toast → hết toast là eframe huỷ cửa sổ, toast kế tiếp tạo
+        // cửa sổ mới và Windows vẽ một nhịp cửa sổ to giữa màn hình
+        // trước khi nó thu về góc phải-dưới (chủ bắt lỗi 2026-12-11).
+        // Lưu ý patch() của egui so visible với active: cả hai đều
+        // false ở đây nên builder không sinh lệnh Visible nào chen vào.
         let vp_id = egui::ViewportId::from_hash_of("nh_toast_window");
         let w = 360.0f32;
-        let h = (self.toasts.len() as f32 * 98.0 + 10.0).min(520.0);
+        let h = (self.toasts.len().max(1) as f32 * 98.0 + 10.0).min(520.0);
         let monitor = ctx.input(|i| i.viewport().monitor_size);
         let pos = monitor.map(|m| {
             egui::pos2((m.x - w - 12.0).max(0.0), (m.y - h - 52.0).max(0.0))
@@ -3154,6 +3165,7 @@ impl NhLogsApp {
             .with_always_on_top()
             .with_resizable(false)
             .with_active(false)
+            .with_visible(false)
             .with_inner_size([w, h]);
         if let Some(p) = pos {
             builder = builder.with_position(p);
@@ -3202,9 +3214,24 @@ impl NhLogsApp {
                 });
             });
         }
-        if let Some(p) = pos {
-            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::OuterPosition(p));
-            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        let want_visible = !self.toasts.is_empty();
+        if want_visible {
+            // Đặt vị trí/kích thước TRƯỚC lệnh hiện, cùng một đợt lệnh:
+            // cửa sổ xuất hiện ngay tại góc phải-dưới với đúng cỡ,
+            // không có nhịp nào ở giữa màn hình.
+            if let Some(p) = pos {
+                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::OuterPosition(p));
+                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+            }
+            if !self.toast_visible {
+                self.toast_visible = true;
+                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Visible(true));
+                crate::log::line("toast window show");
+            }
+        } else if self.toast_visible {
+            self.toast_visible = false;
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Visible(false));
+            crate::log::line("toast window hide");
         }
         if let Some(id) = dismiss {
             self.toasts.retain(|c| c.id != id);
