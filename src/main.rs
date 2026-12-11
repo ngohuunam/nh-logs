@@ -19,6 +19,7 @@ mod models;
 mod sse;
 mod update;
 mod toast;
+mod translate;
 mod tray;
 mod wire;
 

@@ -69,6 +69,24 @@ pub struct Config {
     /// kiểm tra cập nhật tự động.
     #[serde(default)]
     pub github_token: String,
+    /// v0.1.20: nhà cung cấp dịch thông báo lỗi: "google" | "bing" | "ai".
+    #[serde(default = "default_translate_provider")]
+    pub translate_provider: String,
+    /// v0.1.20: endpoint AI tương thích OpenAI (chat completions) để
+    /// dịch, ví dụ http://127.0.0.1:8000/v1/chat/completions (NH Router)
+    /// hoặc https://api.openai.com/v1/chat/completions.
+    #[serde(default)]
+    pub translate_ai_url: String,
+    /// v0.1.20: API key cho endpoint AI (Bearer); rỗng = không gửi.
+    #[serde(default)]
+    pub translate_ai_key: String,
+    /// v0.1.20: tên model cho endpoint AI.
+    #[serde(default)]
+    pub translate_ai_model: String,
+    /// v0.1.20: giao thức endpoint AI: "chat" (chat completions) hoặc
+    /// "responses" (OpenAI Responses API, /v1/responses).
+    #[serde(default = "default_translate_ai_protocol")]
+    pub translate_ai_protocol: String,
 }
 
 fn default_since_preset() -> String {
@@ -88,6 +106,14 @@ fn default_base_url() -> String {
 fn default_page_size() -> i64 {
     50
 }
+fn default_translate_ai_protocol() -> String {
+    "chat".to_string()
+}
+
+fn default_translate_provider() -> String {
+    "google".to_string()
+}
+
 fn default_theme() -> String {
     "auto".to_string()
 }
@@ -118,6 +144,11 @@ impl Default for Config {
             win_h: None,
             mini_mode: false,
             github_token: String::new(),
+            translate_provider: default_translate_provider(),
+            translate_ai_url: String::new(),
+            translate_ai_key: String::new(),
+            translate_ai_model: String::new(),
+            translate_ai_protocol: default_translate_ai_protocol(),
         }
     }
 }

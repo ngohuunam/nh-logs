@@ -56,6 +56,18 @@ pub enum Msg {
     UpdateCheck(Result<Option<crate::update::ReleaseInfo>, String>),
     UpdateProgress(u8),
     UpdateDownloaded(Result<std::path::PathBuf, String>),
+    Translated {
+        key: String,
+        result: Result<String, String>,
+    },
+}
+
+/// Trạng thái dịch một thông báo lỗi (v0.1.20), khoá theo nội dung gốc.
+#[derive(Clone, Debug, PartialEq)]
+enum TranslationState {
+    Pending,
+    Done(String),
+    Failed(String),
 }
 
 /// Trạng thái nút Cập nhật trên topbar (v0.1.16).
@@ -254,6 +266,11 @@ pub struct NhLogsApp {
     /// ngay, không bắt chủ nhớ bấm Lưu (v0.1.17, sau vụ dán token
     /// xong app vẫn báo chưa có token).
     saved_github_token: String,
+    /// Bản dịch thông báo lỗi đã bấm Dịch (cache theo nội dung gốc).
+    translations: std::collections::HashMap<String, TranslationState>,
+    /// Cấu hình dịch đã lưu gần nhất (provider, url, key, model,
+    /// protocol) — đổi là tự lưu như token GitHub.
+    saved_translate_cfg: (String, String, String, String, String),
     /// Kiểm tra lặng lẽ lúc mở app: chỉ hiện khi có bản mới, lỗi/
     /// đã-mới-nhất thì im lặng về Idle.
     update_quiet: bool,
@@ -390,6 +407,14 @@ impl NhLogsApp {
             mini_applied: false,
             update_state: UpdateState::Idle,
             saved_github_token: String::new(),
+            translations: std::collections::HashMap::new(),
+            saved_translate_cfg: (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
             update_quiet: false,
             update_checked_once: false,
             seen_page_ids: std::collections::HashSet::new(),
@@ -513,6 +538,47 @@ impl NhLogsApp {
                 .map(|()| dest)
             });
             let _ = tx.send(Msg::UpdateDownloaded(result));
+            if let Ok(slot) = ctx_handle.lock() {
+                if let Some(ctx) = slot.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    /// Dịch một thông báo lỗi sang tiếng Việt ở thread nền (v0.1.20).
+    /// Chỉ chạy khi chủ bấm nút Dịch — không tự dịch.
+    fn start_translate(&mut self, text: String) {
+        let key = translate_cache_key(
+            &format!(
+                "{}:{}",
+                self.cfg.translate_provider, self.cfg.translate_ai_protocol
+            ),
+            &text,
+        );
+        if matches!(
+            self.translations.get(&key),
+            Some(TranslationState::Pending) | Some(TranslationState::Done(_))
+        ) {
+            return;
+        }
+        if self.translations.len() > 200 {
+            self.translations.clear();
+        }
+        self.translations
+            .insert(key.clone(), TranslationState::Pending);
+        let tcfg = crate::translate::TranslateConfig {
+            provider: self.cfg.translate_provider.clone(),
+            ai_url: self.cfg.translate_ai_url.clone(),
+            ai_key: self.cfg.translate_ai_key.clone(),
+            ai_model: self.cfg.translate_ai_model.clone(),
+            ai_protocol: self.cfg.translate_ai_protocol.clone(),
+        };
+        let tx = self.tx.clone();
+        let ctx_handle = self.ctx_handle.clone();
+        std::thread::spawn(move || {
+            let result = crate::translate::translate_to_vi(&tcfg, &text);
+            let _ = tx.send(Msg::Translated { key, result });
             if let Ok(slot) = ctx_handle.lock() {
                 if let Some(ctx) = slot.as_ref() {
                     ctx.request_repaint();
@@ -1257,6 +1323,13 @@ impl eframe::App for NhLogsApp {
         if !self.update_checked_once {
             self.update_checked_once = true;
             self.saved_github_token = self.cfg.github_token.clone();
+            self.saved_translate_cfg = (
+                self.cfg.translate_provider.clone(),
+                self.cfg.translate_ai_url.clone(),
+                self.cfg.translate_ai_key.clone(),
+                self.cfg.translate_ai_model.clone(),
+                self.cfg.translate_ai_protocol.clone(),
+            );
             crate::update::cleanup_old();
             self.start_update_check(true);
         }
@@ -1403,6 +1476,16 @@ impl eframe::App for NhLogsApp {
                         self.update_state = UpdateState::Failed(e);
                     }
                 },
+                Msg::Translated { key, result } => {
+                    let state = match result {
+                        Ok(t) => TranslationState::Done(t),
+                        Err(e) => {
+                            crate::log::line(&format!("translate failed: {e}"));
+                            TranslationState::Failed(e)
+                        }
+                    };
+                    self.translations.insert(key, state);
+                }
                 Msg::Logs(Ok(res)) => {
                     self.total = res.total;
                     self.summary = res.summary;
@@ -2778,6 +2861,12 @@ impl NhLogsApp {
         let mut tag_remove: Option<String> = None;
         let mut copy_text: Option<String> = None;
         let tags_snapshot = self.all_tags.clone();
+        let translations_snapshot = self.translations.clone();
+        let translate_provider = format!(
+            "{}:{}",
+            self.cfg.translate_provider, self.cfg.translate_ai_protocol
+        );
+        let mut translate_req: Option<String> = None;
 
         egui::Area::new(egui::Id::new("detail_panel"))
             .fixed_pos(pos)
@@ -2878,6 +2967,13 @@ impl NhLogsApp {
                                     .show(ui, |ui| {
                                         ui.label(RichText::new(item.final_error_message.as_str()).size(12.0));
                                     });
+                                translate_row(
+                                    ui,
+                                    &translations_snapshot,
+                                    &translate_provider,
+                                    &item.final_error_message,
+                                    &mut translate_req,
+                                );
                             }
                             if let Some(rr) = &item.route_reason {
                                 if !rr.is_empty() {
@@ -2936,6 +3032,13 @@ impl NhLogsApp {
                                         if let Some(em) = &a.error_message {
                                             if !em.is_empty() {
                                                 ui.label(RichText::new(em.as_str()).size(11.0).color(if dark { Color32::from_rgb(0xF8, 0x71, 0x71) } else { Color32::from_rgb(0xB9, 0x1C, 0x1C) }));
+                                                translate_row(
+                                                    ui,
+                                                    &translations_snapshot,
+                                                    &translate_provider,
+                                                    em,
+                                                    &mut translate_req,
+                                                );
                                             }
                                         }
                                         if let Some(ec) = &a.error_class {
@@ -3105,6 +3208,9 @@ impl NhLogsApp {
         }
         if open_webui {
             self.open_web_ui();
+        }
+        if let Some(text) = translate_req {
+            self.start_translate(text);
         }
         if let Some(leg) = filter_leg {
             self.leg_id = leg;
@@ -3299,6 +3405,57 @@ impl NhLogsApp {
                         self.update_state = UpdateState::Idle;
                     }
                 }
+                ui.separator();
+                ui.label(RichText::new("Dịch thông báo lỗi").strong());
+                egui::Grid::new("cfg_translate_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Nhà cung cấp");
+                    egui::ComboBox::from_id_salt("cfg_translate_provider")
+                        .selected_text(match self.cfg.translate_provider.as_str() {
+                            "bing" => "Bing Translator",
+                            "ai" => "AI endpoint (tự cấu hình)",
+                            _ => "Google Translate",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.cfg.translate_provider, "google".to_string(), "Google Translate");
+                            ui.selectable_value(&mut self.cfg.translate_provider, "bing".to_string(), "Bing Translator");
+                            ui.selectable_value(&mut self.cfg.translate_provider, "ai".to_string(), "AI endpoint (tự cấu hình)");
+                        });
+                    ui.end_row();
+                    ui.label("AI endpoint URL");
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.translate_ai_url).desired_width(260.0).hint_text("http://127.0.0.1:8000/v1/chat/completions"));
+                    ui.end_row();
+                    ui.label("AI API key");
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.translate_ai_key).desired_width(260.0).password(true));
+                    ui.end_row();
+                    ui.label("AI model");
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.translate_ai_model).desired_width(260.0).hint_text("tên model rẻ/nhanh"));
+                    ui.end_row();
+                    ui.label("AI giao thức");
+                    egui::ComboBox::from_id_salt("cfg_translate_ai_protocol")
+                        .selected_text(match self.cfg.translate_ai_protocol.as_str() {
+                            "responses" => "Responses (/v1/responses)",
+                            _ => "Chat Completions (/v1/chat/completions)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.cfg.translate_ai_protocol, "chat".to_string(), "Chat Completions (/v1/chat/completions)");
+                            ui.selectable_value(&mut self.cfg.translate_ai_protocol, "responses".to_string(), "Responses (/v1/responses)");
+                        });
+                    ui.end_row();
+                });
+                ui.label(RichText::new("Nút Dịch trong chi tiết request dùng nhà cung cấp này. AI endpoint là API tương thích OpenAI — Chat Completions hoặc Responses (ví dụ chính NH Router); chỉ điền khi chọn AI. Đổi là tự lưu.").size(11.0).color(ui.visuals().weak_text_color()));
+                let translate_cfg_now = (
+                    self.cfg.translate_provider.clone(),
+                    self.cfg.translate_ai_url.clone(),
+                    self.cfg.translate_ai_key.clone(),
+                    self.cfg.translate_ai_model.clone(),
+                    self.cfg.translate_ai_protocol.clone(),
+                );
+                if translate_cfg_now != self.saved_translate_cfg {
+                    self.saved_translate_cfg = translate_cfg_now;
+                    let _ = crate::config::save(&self.cfg);
+                    crate::log::line("translate settings saved from settings");
+                }
+                ui.separator();
                 ui.checkbox(&mut self.cfg.toast_on_final_error, "Toast khi có request lỗi cuối (final_error)");
                 ui.checkbox(&mut self.cfg.start_in_tray, "Khởi động ẩn trong tray (chỉ Windows)");
                 ui.label(RichText::new(format!(
@@ -3330,6 +3487,60 @@ impl NhLogsApp {
             });
         if !open {
             self.show_settings = false;
+        }
+    }
+}
+
+/// Hàng nút Dịch + bản dịch dưới một thông báo lỗi (v0.1.20).
+/// Bấm nút mới dịch; bản dịch hiện dưới bản gốc, giữ nguyên bản gốc.
+fn translate_cache_key(provider: &str, text: &str) -> String {
+    format!("{provider}\n{text}")
+}
+
+fn translate_row(
+    ui: &mut egui::Ui,
+    translations: &std::collections::HashMap<String, TranslationState>,
+    provider: &str,
+    text: &str,
+    req: &mut Option<String>,
+) {
+    match translations.get(&translate_cache_key(provider, text)) {
+        Some(TranslationState::Done(t)) => {
+            ui.label(
+                RichText::new(format!("Bản dịch: {t}"))
+                    .size(11.5)
+                    .color(if ui.visuals().dark_mode {
+                        Color32::from_rgb(0x93, 0xC5, 0xFD)
+                    } else {
+                        Color32::from_rgb(0x1D, 0x4E, 0xD8)
+                    }),
+            );
+        }
+        Some(TranslationState::Pending) => {
+            ui.label(
+                RichText::new("Đang dịch…")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
+        Some(TranslationState::Failed(e)) => {
+            if ui.small_button("Dịch lại").clicked() {
+                *req = Some(text.to_string());
+            }
+            ui.label(
+                RichText::new(e.as_str())
+                    .size(11.0)
+                    .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
+            );
+        }
+        None => {
+            if ui
+                .small_button("Dịch")
+                .on_hover_text("Dịch thông báo lỗi này sang tiếng Việt (nhà cung cấp chọn trong Cấu hình)")
+                .clicked()
+            {
+                *req = Some(text.to_string());
+            }
         }
     }
 }
