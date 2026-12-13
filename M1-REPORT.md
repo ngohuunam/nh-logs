@@ -620,3 +620,24 @@ Chủ hỏi thêm translate vì không đọc được tiếng Trung; chọn "ch
 Kiểm chứng: endpoint thật thử bằng python từ VM — zh-CN → tiếng Việt đúng. Build sạch, test 65/65 (thêm 2 test encode/parse), windows-gnu check 0 lỗi. GUI smoke Xvfb: nút Dịch hiện đúng chỗ; trạng thái lỗi + Dịch lại gọn trong panel; trạng thái Done qua stub dịch cục bộ hiện "Bản dịch: Dịch vụ ngược dòng tạm thời không khả dụng..." (shots/v0220-done-crop.png). Chưa kiểm chứng được: app gọi thẳng Google từ giàn VM — proxy egress của VM dùng CA riêng, rustls không tin (UnknownIssuer); trên máy chủ kết nối thẳng Google với CA công cộng nên không dính. Xác nhận cuối ở máy thật.
 Bổ sung cùng ngày theo yêu cầu chủ (thêm Bing + cấu hình endpoint AI): ba nhà cung cấp chọn trong Cấu hình mục "Dịch thông báo lỗi" — Google (mặc định), Bing Translator (luồng web: lấy params_AbusePreventionHelper + IG từ trang translator, POST ttranslatev3; thử thật bằng python từ VM: zh-Hans → tiếng Việt đúng), AI endpoint tương thích OpenAI chat-completions (URL + API key Bearer + model, prompt hệ thống chỉ trả bản dịch giữ mã lỗi/request id; ví dụ chính NH Router). Cấu hình dịch tự lưu khi đổi như token GitHub; cache bản dịch khoá theo nhà cung cấp + nội dung. Kiểm chứng: build sạch, test 67/67 (thêm test parse Bing/AI), windows-gnu check 0 lỗi; smoke Xvfb: AI endpoint qua stub cục bộ dịch trọn vòng (stub nhận đúng payload chat-completions, bản dịch hiện trong panel — shots/v0220-ai-crop.png), mục cấu hình hiện đúng (shots/v0220-settings3-crop.png). Google/Bing gọi thẳng từ app trên giàn VM vẫn vướng CA proxy như đã ghi; xác nhận cuối ở máy chủ.
 Bổ sung tiếp cùng ngày (chủ: "thêm protocol response nữa"): endpoint AI hỗ trợ cả hai giao thức OpenAI — Chat Completions (/v1/chat/completions, messages) và Responses (/v1/responses, instructions + input; parse output[].content[] type output_text, hoặc output_text cấp trên). Chọn ở ô "AI giao thức" trong Cấu hình, tự lưu như các trường dịch khác; khoá cache bản dịch gồm cả giao thức. Kiểm chứng: build sạch, test 67/67, windows-gnu check 0 lỗi; smoke Xvfb qua stub Responses cục bộ dịch trọn vòng (shots/v0220-resp-crop.png).
+Phát hành v0.1.20 (chủ duyệt "Cắt v0.1.20 luôn" 2026-12-11 15:16): bump đúng một lần, push base b948d1a3 → remote commit 96175158e001da80c9f1bcd26eef0fc7a4145102 (main + tag v0.1.20), CI completed/success (run 21), release https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.20, asset nh-logs-v0.1.20-windows-x64.exe 4.084.736 bytes. Chờ chủ xác nhận runtime: bấm Dịch trên lỗi tiếng Trung thật (Google/Bing/AI), chữ Hán hiện đúng (v0.1.19), toast không chớp giữa màn hình (v0.1.18), vòng cập nhật một-bấm, nút X ẩn tray (v0.1.15).
+
+
+## 35. Chuẩn hoá tài liệu (2026-12-13)
+
+Rà soát cho thấy SPEC.md còn mô tả thiết kế ban đầu (tokio, cấu hình
+TOML) trong khi triển khai dùng thread nền std + mpsc và config JSON;
+README chỉ là bản tóm tắt ngắn; chưa có CHANGELOG sau 20 bản phát hành.
+Nguyên nhân: báo cáo triển khai được cập nhật từng đợt nhưng SPEC/README
+không được rà lại kể từ bản đầu.
+
+Khắc phục: SPEC.md viết lại theo trạng thái triển khai tại v0.1.20
+(stack, hợp đồng API/CSRF, giao diện, tính năng native, cấu hình, kiểm
+chứng, giới hạn đã biết, quyết định thiết kế); README.md viết đầy đủ
+(cài đặt, cấu hình, build, kiểm thử, phát hành); CHANGELOG.md bổ sung
+đủ v0.1.0–v0.1.20. Cả ba tài liệu viết theo văn phong kỹ thuật chuyên
+nghiệp, không chứa dữ liệu cá nhân. Quy ước từ nay: mỗi bản phát hành
+kèm mục CHANGELOG trong cùng luồng bump/commit/push/tag; SPEC và README
+được rà soát trong cùng phiên mỗi khi hành vi hoặc stack thay đổi.
+M1-REPORT.md là báo cáo triển khai nội bộ, không thuộc bộ tài liệu
+phát hành.

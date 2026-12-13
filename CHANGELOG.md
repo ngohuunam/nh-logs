@@ -1,0 +1,176 @@
+# CHANGELOG — nh-logs
+
+Lịch sử phát hành của nh-logs. Asset của mỗi bản:
+`nh-logs-v<x.y.z>-windows-x64.exe`. Đặc tả kỹ thuật hiện hành:
+[SPEC.md](SPEC.md).
+
+Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, tại thời
+điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
+Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
+
+## v0.1.20 — 2026-12-11
+
+- Nút **Dịch** dưới thông báo lỗi trong panel chi tiết (banner lỗi cuối +
+  lỗi từng attempt): bấm mới dịch sang tiếng Việt, bản dịch hiện dưới bản
+  gốc, giữ nguyên bản gốc. Cache theo nhà cung cấp + nội dung.
+- Bốn đường dịch, chọn trong Cấu hình → "Dịch thông báo lỗi" (đổi là tự
+  lưu): **Google Translate** (mặc định, không key), **Bing Translator**
+  (luồng web, không key), **AI endpoint** tương thích OpenAI với URL +
+  API key + model tự cấu hình, hỗ trợ cả **Chat Completions**
+  (`/v1/chat/completions`) và **Responses** (`/v1/responses`).
+- reqwest thêm feature `socks` (đọc proxy hệ thống cho đường dịch).
+- Kiểm chứng: 67/67 test, windows-gnu check 0 lỗi, smoke Xvfb đủ 4 đường
+  (Google/Bing qua endpoint thật bằng python + stub cục bộ cho UI; AI
+  Chat/Responses qua stub cục bộ). Gọi thẳng Google/Bing từ app trên máy
+  Windows thật: chờ xác nhận trên máy Windows thật.
+
+## v0.1.19 — 2026-12-11
+
+- Sửa lỗi chữ Hán/Nhật/Hàn và các hệ chữ khác hiện thành "?": nạp font hệ
+  thống làm fallback cuối chuỗi cho cả hai họ font (CJK: simhei/msyh/Deng/
+  simsun/msjh; JP: YuGothR/meiryo/msgothic; KR: malgun/gulim; Scripts:
+  segoeui), không nhúng font CJK vào binary. Log `fallback font <nhóm>: …`.
+- Giới hạn đã biết: emoji màu không vẽ được (ab_glyph), có thể thành "?".
+- Kiểm chứng: smoke Xvfb lỗi mẫu Trung/Nhật/Hàn/Nga hiện đủ.
+
+## v0.1.18 — 2026-12-11
+
+- Toast không còn vẽ cửa sổ to giữa màn hình mỗi lần hiện: viewport toast
+  tồn tại thường trực, tạo ẩn một lần, hiện/ẩn bằng lệnh Visible (đặt vị
+  trí + kích thước trước khi hiện), thay cơ chế tạo/huỷ cửa sổ theo toast.
+- Kiểm chứng: smoke Xvfb hiện thẳng góc phải-dưới + tự ẩn sau hết hạn;
+  nhịp chớp Windows/DWM chờ xác nhận trên máy Windows thật.
+
+## v0.1.17 — 2026-12-10
+
+- Token GitHub dán xong vẫn báo chưa có: bỏ ô "Admin token" gây dán nhầm
+  khỏi Cấu hình (trường config giữ để tương thích), token GitHub tự lưu
+  xuống đĩa ngay khi ô nhập đổi, câu báo lỗi chỉ rõ tên ô, HTTP 404 từ
+  GitHub dịch thành hướng dẫn quyền repo.
+
+## v0.1.16 — 2026-12-10
+
+- Tự cập nhật từ GitHub Releases: nút Cập nhật trên topbar, kiểm tra lặng
+  lẽ lúc mở, bấm là tải asset Windows + tự thay exe (đổi tên exe đang chạy
+  thành `*.old.exe`) + khởi động lại. Repo private nên cần fine-grained
+  PAT chỉ-đọc dán một lần trong Cấu hình (không nhúng token vào exe).
+- Chưa kiểm chứng tại thời điểm phát hành: vòng tải/thay/khởi động lại
+  thật trên Windows.
+
+## v0.1.15 — 2026-12-10
+
+- Nút X không ẩn cửa sổ — gốc rễ: cache cờ VISIBLE của winit lệch với
+  trạng thái thật sau khi tray Show bằng Win32 thô, nên lệnh ẩn qua egui
+  thành no-op vĩnh viễn. Sửa: ẩn cũng đi đường Win32 thô
+  (`ShowWindow(SW_HIDE)`), Show gửi thêm `Visible(true)` để đồng bộ cache,
+  subclass đóng cửa sổ đổi từ comctl32 sang tráo window proc
+  (`SetWindowLongPtrW`, log `verified=1`).
+- Hành vi nút X chờ xác nhận trên máy Windows thật.
+
+## v0.1.14 — 2026-12-10
+
+- Tooltip bảng hẹp dọc bất thường (Area của egui nhớ kích thước theo id,
+  vòng lặp tự khoá ~55px): tooltip tự sơn bằng layer painter, đo galley
+  theo font thật, không còn trạng thái kích thước.
+- Cuộn bảng bị kéo ngược về hàng đã chọn (`scroll_to_me` gọi mỗi frame):
+  chỉ phím ↑/↓ mới yêu cầu cuộn tới hàng, đúng một frame.
+
+## v0.1.13 — 2026-12-10
+
+- **Mini mode**: cửa sổ tắt trang trí, chỉ còn đúng 3 dòng log, cao 80px,
+  nền trong suốt 65% (Win32 layered window), kéo di chuyển ngay trên dải,
+  bung ra bằng double-click / F9 / menu tray; trạng thái được nhớ.
+- **Toast thành cửa sổ riêng** always-on-top neo góc phải-dưới màn hình,
+  tự hết hạn 10 giây; bấm thẻ mở cửa sổ chính + chi tiết, bấm × chỉ tắt
+  (sửa lỗi × vừa tắt vừa mở chi tiết).
+- **Toast dự phòng theo diff**: SSE đứt vẫn bắn toast từ dòng final_error
+  mới ở trang 1 (chống trùng theo request_id), kèm log chẩn đoán.
+ 
+
+## v0.1.12 — 2026-12-09
+
+- Nhãn "Đang tải lại…" không còn đẩy bảng nhảy mỗi lần có record mới:
+  chỉ báo chuyển xuống thanh phân trang cố định.
+
+## v0.1.11 — 2026-12-09
+
+- Cột Đường đi bị cắt "XING-2 …": vùng badge cố định chỉ trừ khi hàng
+  thật sự có badge.
+- Chớp cửa sổ khi khởi động ẩn: sinh cửa sổ ngoài màn hình (1×1 tại
+  -32000,-32000) khi `start_in_tray`, khôi phục hình học khi mở từ tray.
+- Subclass chặn thêm `WM_SYSCOMMAND/SC_CLOSE` ngoài `WM_CLOSE`.
+- Version vào tiêu đề cửa sổ: "NH Logs v<x.y.z>".
+
+## v0.1.10 — 2026-12-09
+
+- Chặn `WM_CLOSE` bằng window subclass: bấm X ẩn xuống tray ở mức OS,
+  không phụ thuộc frame egui.
+
+## v0.1.9 — 2026-12-09
+
+- Nhớ cấu hình đầy đủ: bộ lọc, outcome/"Chỉ lỗi", triage, LIVE, vị trí +
+  kích thước cửa sổ (tự ghi gộp tối đa 1 lần/2 giây).
+- Cột Giao thức nới 62→86px (badge RESP→OAI hết clip), vùng badge 232px.
+- Toàn bảng một cỡ chữ 12; startup hide watcher canh giấu cửa sổ 5ms.
+ 
+
+## v0.1.8 — 2026-12-09
+
+- Bảng Requests vẽ tay hoàn toàn bằng painter: header và mọi hàng sơn tại
+  đúng một mảng tọa độ cột, badge tại x cố định, clip cứng từng ô — hết
+  lệch cột/nhảy badge.
+
+## v0.1.7 — 2026-12-09
+
+- Badge đo bề rộng theo font thật, không wrap/phình quá hàng; chữ Đường
+  đi cắt theo pixel đo thật; nút "Chỉ lỗi" bật/tắt hai chiều.
+
+## v0.1.6 — 2026-12-09
+
+- Show cửa sổ từ tray bằng Win32 trực tiếp (`ShowWindow` +
+  `SetForegroundWindow`, khớp HWND theo tiêu đề + PID), không qua lệnh
+  viewport của egui.
+
+## v0.1.5 — 2026-12-09
+
+- Thread pump tray tự thực thi Quit/Show/OpenWebUi tại chỗ thay vì chờ
+  `update()` (viewport ẩn thì không frame nào chạy).
+
+## v0.1.4 — 2026-12-09
+
+- Hai đường nhận sự kiện tray độc lập + log chẩn đoán
+  `%APPDATA%\nh-logs\nh-logs.log`. Log này chứng minh `update()` không
+  chạy lại khi cửa sổ ẩn — nền cho v0.1.5/v0.1.6.
+
+## v0.1.3 — 2026-12-08
+
+- SSE tự nối lại thật: thread đọc dòng riêng, watchdog im lặng 20 giây,
+  ticket mới + backoff 1/2/4/8 giây, keepalive nuôi liveness.
+- Tray pump riêng đánh thức egui; double-click tray hiện cửa sổ; nút
+  Thoát trong Cấu hình; mở Web UI bằng `rundll32 url.dll,FileProtocolHandler`.
+ 
+
+## v0.1.2 — 2026-12-07
+
+- Sau phản hồi chạy thật đầu tiên: bỏ cửa sổ cmd
+  (`windows_subsystem = "windows"`), hàng mỏng pitch 25px, humanize độ
+  trễ, cột Đường đi flex + số căn phải, chip `sess n/m (max)`, outcome
+  chips có số đếm từ facets, preset thời gian + chip triage, SSE gửi
+  `Origin` + `Sec-Fetch-Site` same-origin (thiếu là daemon trả 403),
+  poll dự phòng 10 giây khi SSE mất.
+
+## v0.1.1 — 2026-12-07
+
+- Logo nh-logs (theo logo NH Router, cột phải tách ba đoạn như dòng log)
+  gắn icon cửa sổ/tray/exe (8 size trong PE).
+
+## v0.1.0 — 2026-12-07
+
+- Bản đầu: M1–M4 trong một đợt — bảng Requests + chip outcome + lọc +
+  phân trang, panel chi tiết + Wire 4 chặng + diagnostics + sao chép,
+  tab Lượt + tags ghi/xóa + export CSV/JSONL/JSON, SSE live + tray +
+  toast final_error có gộp chống spam, phím tắt, theme auto/light/dark.
+- Stack chốt từ đầu và giữ tới nay: eframe/egui 0.29 glow-only, reqwest
+  blocking + rustls, thread nền std + mpsc (không tokio), config JSON
+  (không TOML). CI GitHub Actions build Windows theo tag `v*`.
+ 
