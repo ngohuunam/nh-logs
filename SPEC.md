@@ -1,8 +1,8 @@
 # SPEC — nh-logs
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
-của NH Router. Tài liệu này mô tả hành vi của bản phát hành hiện tại
-(**v0.1.20**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
+(**v0.1.21**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -15,11 +15,13 @@ Clients) nằm ngoài phạm vi và tiếp tục dùng giao diện web của NH 
 
 Nguyên tắc bất biến:
 
-- **Zero-Content:** ứng dụng không hiển thị nội dung prompt/response
-  trong bất kỳ trường hợp nào, kể cả khi API trả về dữ liệu đó.
-- **Chỉ đọc, trừ tags:** thao tác ghi duy nhất tới daemon là gắn/gỡ tag
-  cho request. Ứng dụng không sửa cấu hình routing, không có cơ sở dữ
-  liệu riêng, không lưu bản sao log.
+- **Zero-Content** áp dụng cho cách trình bày Wire. Giao diện hiển thị
+  thông báo lỗi do daemon trả về. Nút sao chép JSON lấy nguyên phản hồi
+  chi tiết và export ghi dữ liệu từ daemon. Các đường này không tự lọc
+  nội dung nhạy cảm. Dịch lỗi theo yêu cầu có thể gửi dữ liệu ra ngoài (§7.6).
+- **Chỉ đọc, trừ tags** áp dụng cho dữ liệu nghiệp vụ trên daemon. Ứng
+  dụng còn gửi POST xin ticket SSE, lưu cấu hình, log chẩn đoán và các
+  bản xuất do người dùng yêu cầu (§8).
 - **Một file thực thi:** phát hành dạng một exe Windows x64, không cần
   cài đặt, chạy nền trong system tray.
 
@@ -47,10 +49,8 @@ Nguyên tắc bất biến:
 | Cấu hình | JSON, xem §8 | |
 | Đóng gói | `cargo build --release` | opt-z, LTO fat, codegen-units 1, panic abort, strip symbols; icon nhúng qua build script |
 
-Ứng dụng vẽ lại theo sự kiện (dữ liệu mới, SSE, thao tác người dùng),
-không polling giao diện. `unsafe` chỉ xuất hiện ở lớp FFI Win32 trực
-tiếp trong module tray, nơi egui 0.29 không có API tương ứng; mỗi đường
-code đó đều ghi log chẩn đoán.
+Ứng dụng vẽ lại theo sự kiện. `src/app.rs` cũng hẹn vẽ lại bằng
+`request_repaint_after` để cập nhật trạng thái kết nối và các bộ đếm.
 
 ## 3. Hợp đồng API với daemon
 
@@ -81,7 +81,17 @@ code đó đều ghi log chẩn đoán.
 | `GET /api/logs/tags` | Danh sách tag | |
 | `POST`/`DELETE /api/logs/requests/{request_id}/tags[/{tag}]` | Gắn/gỡ tag | Tag tối đa 64 ký tự; thao tác ghi duy nhất của ứng dụng |
 | `GET /api/logs/export` | Xuất dữ liệu | `format=csv\|jsonl\|json`, `view=requests\|turns`; lưu vào thư mục `exports` cạnh file cấu hình và hiển thị đường dẫn |
-| `POST /api/sse/ticket`, `GET /api/events?ticket=…` | Kênh LIVE | Ticket dùng một lần, thời hạn 30 giây; thiếu ticket trả 401 |
+| `POST /api/sse/ticket`, `GET /api/events?ticket=…` | Kênh LIVE | POST gửi `{}`. GET gửi `Accept: text/event-stream`. Client xin ticket mới mỗi lần kết nối |
+
+Theo `src/api.rs` và `src/app.rs`, REST có timeout 15 giây. Danh sách
+truyền `page` và `page_size`. UI để trống `warning_code` và `trace_id`.
+Facets và export bỏ phân trang. `facets_variant()` còn bỏ `outcome` và
+các cờ triage. Export giữ bộ lọc của truy vấn.
+
+Khi thêm tag, client cắt khoảng trắng hai đầu, từ chối chuỗi rỗng,
+ký tự điều khiển hoặc chuỗi dài hơn 64 ký tự Unicode rồi POST JSON
+`{"tag":"…"}` vào `/tags` của request. DELETE dùng `/tags/{tag}` với
+tag mã hóa theo URL. Lỗi ghi được hiển thị trong giao diện.
 
 Tham số triage: `has_failover=1`, `has_drift=1`, `has_warnings=1`,
 `has_turn_limit=1`, `has_rc11_recovery=1`, `protocol_bridged=1`;
@@ -95,11 +105,18 @@ Bốn loại sự kiện: `connected`, `snapshot_reloaded`,
 `id`, `request_id`, `session_id`, `turn_id`, `client_id`,
 `outcome_category`, `status_code`, `cost_vnd`.
 
-Hành vi client: mỗi lần kết nối dùng một thread đọc dòng riêng; watchdog
-20 giây không có byte nào thì coi như mất kết nối; mọi byte, kể cả
-keepalive dạng comment, đều tính là dấu hiệu sống; kết nối lại bằng
-ticket mới với backoff 1/2/4/8 giây và không bỏ cuộc. Khi LIVE đang bật
-mà SSE mất kết nối, ứng dụng poll dự phòng mỗi 10 giây.
+`src/api.rs` đặt timeout kết nối SSE là 5 giây. `src/sse.rs` tính cả
+keepalive vào hoạt động của luồng. Khi kết nối đang ở trạng thái
+`Connected`, UI suy ra `Lost` nếu mốc hoạt động cuối đã quá 15 giây.
+Watchdog của luồng đọc dùng ngưỡng im lặng 20 giây. Mỗi lần nối lại
+xin ticket mới, chờ lần lượt 1, 2, 4 rồi 8 giây giữa các lần lỗi và
+lặp ở mức 8 giây đến khi có lệnh dừng.
+
+`should_fallback_poll` và vòng cập nhật trong `src/app.rs` chỉ cho phép
+tải dự phòng khi LIVE bật, không tạm dừng, trạng thái khác `Connected`,
+đang ở trang 1, panel chi tiết đóng, ô tìm kiếm trống và không đang tải.
+Hai lần poll cách nhau ít nhất 10 giây. Tạm dừng chặn việc tự làm mới
+bảng. Toast SSE vẫn có thể xuất hiện nếu LIVE và thông báo còn bật.
 
 ## 4. Giao diện chính
 
@@ -108,8 +125,9 @@ mà SSE mất kết nối, ứng dụng poll dự phòng mỗi 10 giây.
   Cập nhật. Tiêu đề cửa sổ chứa phiên bản: `NH Logs v<x.y.z>`.
 - **Thanh lọc:** ô tìm kiếm, chip kết quả kèm số đếm (Tất cả / Thành
   công / Đã cứu / Lỗi cuối / Cổng chặn), preset thời gian, chip triage,
-  bộ lọc nâng cao (Leg, Cache, Loại, Client, Lớp lỗi, Tag). Toàn bộ bộ
-  lọc và trạng thái LIVE được khôi phục ở lần mở sau.
+  bộ lọc nâng cao (Leg, Cache, Loại, Client, Lớp lỗi, Tag). Các bộ lọc ghi trong
+  `Config` và cờ LIVE được khôi phục ở lần mở sau. Chuỗi tìm kiếm, số
+  trang và trạng thái tạm dừng không được lưu.
 - **Bảng Requests:** hàng cao 25px, mỗi ô một dòng, thống nhất cỡ chữ
   12. Độ rộng cột cố định: Thời gian 130, Loại 104, Client 118, Model
   172, Giao thức 86, Tokens 292, Độ trễ 66, Chi phí 66, Tags 84; cột
@@ -120,8 +138,12 @@ mà SSE mất kết nối, ứng dụng poll dự phòng mỗi 10 giây.
 - **Số liệu:** Cache % = `cached ÷ input` (`input_tokens` đã bao gồm
   phần cached theo chuẩn hoá usage của router). Độ trễ hiển thị dạng
   rút gọn (`30s`, `34,5s`, `2,2m`).
-- **Chế độ Lượt:** mỗi lượt một hàng, mở rộng tại chỗ; request con nạp
-  từng đợt 10.
+- **Chế độ Lượt:** mỗi lượt một hàng vẽ tay trên lưới cột cố định như
+  bảng Requests (nút mở/thu gọn, Thời gian, Client, Turn/Session co
+  giãn, Request, Loại, Giao thức, Tokens/Cache, Chi phí, Độ trễ, Nguồn
+  lỗi, Tags), mở rộng tại chỗ bằng cách bấm cả hàng hoặc nút Mở rộng;
+  request con nạp từng đợt 10, bấm cả hàng request con mở panel chi
+  tiết.
 - **Phân trang:** phía server, 25/50/100 dòng mỗi trang. Chỉ báo tải
   lại nằm ở thanh phân trang cố định để bảng không xê dịch khi có bản
   ghi mới. Cuộn bảng không bị kéo về hàng đang chọn.
@@ -159,10 +181,13 @@ chặn (n) → Chưa gán dây → Client tắt → Client 4xx → Client ngắt
 
 ### 7.1 Toast lỗi cuối
 
-Chỉ bắn cho `final_error` mới; từ 5 lỗi trong 30 giây gộp thành một
-toast tổng; chống trùng theo `request_id`. Hai đường nạp: sự kiện SSE
-`request_logged` và cơ chế diff trang 1 khi SSE mất kết nối (lần tải
-đầu là mốc nền, không bắn toast). Toast là cửa sổ riêng always-on-top
+Khi LIVE và thông báo cùng bật, ứng dụng nhận `final_error` từ SSE và
+so sánh các lần tải trang 1 của Requests theo `request_id`. Lần đầu
+lập mốc nền. Chỉ so sánh khi `suppress_diff_toast` tắt, kể cả lúc SSE
+đang nối. `src/toast.rs` phát từng thẻ cho bốn lỗi đầu trong cửa sổ
+30 giây, phát tổng ở lỗi thứ năm và hạn chế các thẻ tiếp theo.
+
+Toast là cửa sổ riêng always-on-top
 neo góc phải-dưới màn hình chính, rộng 360px, cao tối đa 520px, không
 cướp focus, tự hết hạn sau 10 giây. Viewport toast tồn tại thường trực
 và hiện/ẩn bằng lệnh Visible để tránh chớp cửa sổ khi tạo mới. Bấm vào
@@ -210,7 +235,7 @@ của thư viện vẽ chữ.
 Ứng dụng kiểm tra phiên bản mới lặng lẽ khi khởi động và qua nút Cập
 nhật trên topbar, bằng GitHub Releases API. Kho phát hành là private nên
 cần một fine-grained personal access token chỉ-đọc, nhập một lần trong
-Cấu hình và tự lưu khi nhập. Khi có bản mới, ứng dụng tải asset Windows
+Cấu hình và tự lưu khi nhập. Khi người dùng bấm nút xác nhận bản mới, ứng dụng tải asset có hậu tố `windows-x64.exe`
 về file tạm cùng thư mục với file thực thi, đổi tên file đang chạy
 thành hậu tố `.old.exe`, đưa bản mới vào đúng tên cũ, khởi động lại và
 dọn file cũ ở lần mở kế tiếp.
@@ -220,17 +245,22 @@ dọn file cũ ở lần mở kế tiếp.
 Nút Dịch nằm dưới banner lỗi cuối và dưới thông báo lỗi của từng
 attempt; chỉ dịch khi người dùng bấm, bản dịch tiếng Việt hiển thị dưới
 bản gốc, kết quả được cache theo nhà cung cấp, giao thức và nội dung.
-Nhà cung cấp chọn trong Cấu hình và tự lưu khi thay đổi:
+Cache nằm trong bộ nhớ. Khóa không gồm URL hoặc model AI. Khi khởi tạo
+lượt dịch mới, ứng dụng xóa cache nếu đã có hơn 200 mục. `src/translate.rs`
+đặt timeout 30 giây cho mỗi yêu cầu HTTP. Cấu hình được tự lưu khi đổi.
 
 - **Google Translate** — endpoint dịch miễn phí, không cần API key.
 - **Bing Translator** — luồng web của Bing Translator, không cần API key.
 - **AI endpoint** — API tương thích OpenAI do người dùng cấu hình
-  (URL, API key dạng Bearer, tên model), hỗ trợ cả giao thức Chat
+  (URL đầy đủ và model bắt buộc, Bearer key tùy chọn), hỗ trợ cả giao thức Chat
   Completions (`/v1/chat/completions`) và Responses (`/v1/responses`).
+  Client POST trực tiếp vào URL đã nhập, không tự nối đường dẫn.
+  `chat` gửi `messages`, `responses` gửi `instructions` và `input`.
   Prompt hệ thống yêu cầu chỉ trả bản dịch, giữ nguyên mã lỗi và
   request id.
 
-Chỉ nội dung thông báo lỗi của provider được gửi đi khi bấm nút. Lỗi
+Khi bấm Dịch, thông báo lỗi được gửi nguyên văn cho dịch vụ đã chọn.
+Google nhận văn bản trong tham số URL `q`. Lỗi
 dịch hiển thị gọn trong panel kèm nút Dịch lại. Endpoint của Google và
 Bing là endpoint không chính thức; nếu bị thay đổi hoặc chặn, tính năng
 báo lỗi rõ ràng thay vì treo.
@@ -241,36 +271,33 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
 `$XDG_CONFIG_HOME/nh-logs/` hoặc `~/.config/nh-logs/` trên Linux.
 
 - `config.json` — cấu hình dạng JSON. Thiếu file thì tạo mặc định;
-  file hỏng không parse được thì dùng mặc định và giữ nguyên file lỗi.
+  nếu JSON hỏng thì nạp mặc định. Lần lưu sau có thể ghi đè file hỏng.
   Nhóm trường chính: `base_url` (mặc định `http://127.0.0.1:8000`),
   `theme` (`auto`/`light`/`dark`), `page_size`, `toast_on_final_error`,
-  `start_in_tray`, `view_mode`, `since_preset`, toàn bộ bộ lọc,
+  `start_in_tray`, `view_mode`, `since_preset`, các bộ lọc ở §4 trừ ô tìm kiếm,
   `live_on`, hình học cửa sổ, `mini_mode`, token cập nhật, cấu hình
-  dịch (nhà cung cấp, URL, key, model, giao thức). Trạng thái được ghi
-  gộp tối đa một lần mỗi 2 giây khi thay đổi, và ghi nốt khi thoát.
+  dịch (nhà cung cấp, URL, key, model, giao thức). `src/config.rs` đặt mặc định 50 dòng,
+  `requests`, `1h`, `auto`, LIVE và toast bật, mini và khởi động ẩn tắt.
+  Thay đổi trạng thái thông thường được ghi gộp cách nhau ít nhất 2 giây.
+  `github_token` và `translate_ai_key` lưu dưới dạng văn bản rõ trong JSON.
+  Dịch mặc định dùng `translate_provider=google` và `translate_ai_protocol=chat`.
 - `nh-logs.log` — log chẩn đoán, ghi nối từng dòng không đệm. Chỉ ghi
   sự kiện vận hành (khởi động, tray, hiện/ẩn cửa sổ, toast, cập nhật,
-  font fallback, lỗi dịch), không ghi nội dung log request. Chưa có cơ
+  font fallback, lỗi dịch). Log có thể chứa `request_id` và chi tiết lỗi. Chưa có cơ
   chế xoay vòng file log.
 - `exports\` — file xuất CSV/JSONL/JSON.
 
 ## 9. Kiểm chứng và giới hạn đã biết
 
-- Bộ test đơn vị: 67 test, chạy bằng `cargo test --release`. Self-test
-  đầu-cuối với stub daemon: `nh-logs --self-test`. Code Windows được
-  kiểm tra biên dịch chéo bằng target `x86_64-pc-windows-gnu`.
-- Hợp đồng API ở §3 đã được kiểm chứng trực tiếp trên daemon thật:
-  health, danh sách, facets, chi tiết/chẩn đoán theo `request_id`,
-  lượt, vòng gắn/xóa tag, export, ticket và keepalive SSE.
-- Giao diện được kiểm chứng bằng smoke test tự động kèm ảnh chụp cho
-  từng đợt thay đổi (bảng, tooltip, cuộn, mini, toast, font đa hệ chữ,
-  dịch).
-- Các hành vi phụ thuộc thời gian thực của Windows/DWM (ẩn cửa sổ bằng
-  nút X, toast không chớp, vòng tự cập nhật trọn vẹn, gọi thẳng dịch vụ
-  dịch từ ứng dụng) cần xác nhận trên máy Windows thật; log chẩn đoán
-  là nguồn đối chiếu đầu tiên khi có báo lỗi.
-- Ngân sách bộ nhớ khi idle chưa được đo trên Windows thật; số đo trong
-  môi trường render phần mềm không đại diện cho GPU thật.
+- `Cargo.toml` xác định binary `nh-logs` v0.1.20 tại `src/main.rs`.
+  Mục §3–§8 mô tả hành vi phía client theo mã nguồn. Các quy tắc phía
+  daemon là điều kiện tương thích mong đợi.
+- Có thể kiểm tra bằng `cargo test --release` và `nh-logs --self-test [base_url]`.
+  Self-test chọn URL theo thứ tự đối số, `NH_LOGS_BASE_URL`, rồi cấu hình.
+  Dùng daemon thử nghiệm vì có thao tác gắn và gỡ tag.
+- **NOT_VERIFIED** cho lần đối chiếu tĩnh này gồm kết quả build và test,
+  hành vi daemon thật, tray và toast trên Windows, bộ nhớ idle, dịch vụ
+  dịch trực tuyến và vòng tải, thay exe, khởi động lại.
 - Chưa hỗ trợ: gửi token khi daemon đặt `NH_ADMIN_TOKEN`, deep-link
   tới leg trong giao diện web, hộp thoại chọn file khi export, xoay
   vòng file log, emoji màu.
@@ -284,7 +311,7 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
 | D3 | Chi tiết request là panel trượt phải khoảng 640px |
 | D4 | Chế độ Request giao trước, chế độ Lượt giao sau |
 | D5 | Toast bật mặc định, chỉ cho `final_error`, có gộp chống spam |
-| D6 | Nếu CSRF chặn ghi tag thì chấp nhận chỉ-đọc, không vòng qua backend (thực tế ghi được nhờ khai báo same-origin, §3.1) |
+| D6 | Nếu CSRF chặn ghi tag thì chấp nhận chỉ-đọc, không vòng qua backend (§3.1) |
 | D7 | Theme mặc định `auto` theo hệ điều hành |
 | D8 | Cache % = `cached ÷ input` |
 | D9 | Nút X thu xuống tray; thoát hẳn qua menu tray/Cấu hình |
@@ -295,7 +322,7 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
 ## 11. Quy ước phát hành
 
 Phiên bản chỉ tăng đúng một lần cho mỗi đợt phát hành, tại thời điểm
-đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng. CI
-build bản Windows theo tag `v*` và tạo GitHub Release kèm file thực
-thi. Tài liệu được rà soát lại trong cùng phiên làm việc mỗi khi hành
+đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng. `.github/workflows/release.yml`
+hỗ trợ tag `v*` và `workflow_dispatch`, lấy phiên bản từ `Cargo.toml`
+để đặt tên asset `nh-logs-v<version>-windows-x64.exe`. Tài liệu được rà soát lại trong cùng phiên làm việc mỗi khi hành
 vi hoặc stack thay đổi.

@@ -2646,51 +2646,7 @@ impl NhLogsApp {
                 );
             }
             if let Some(tip) = tooltip {
-                // v0.1.14: tooltip TỰ SƠN bằng painter — KHÔNG dùng
-                // show_tooltip_at_pointer nữa. Bản cũ dùng MỘT id
-                // "table-tip" cho mọi ô: Area của egui nhớ kích thước
-                // tooltip trước theo id, label lại wrap theo đúng bề
-                // rộng nhớ đó → một lần hover sát mép phải màn hình
-                // (vùng trống còn ~30px) là mọi tooltip về sau bị kẹt
-                // ở bề rộng ~55px, chữ wrap từng ký tự thành cột dọc
-                // (chủ chụp ảnh gửi 2026-12-10 16:19). Tự sơn: đo chữ
-                // bằng font thật, wrap tối đa 520px, lật phía khi chạm
-                // mép màn hình — không còn vòng lặp kích thước nào.
-                if let Some(p) = pointer_pos {
-                    let screen = ui.ctx().screen_rect();
-                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
-                        egui::Order::Tooltip,
-                        egui::Id::new("table-tip-layer"),
-                    ));
-                    let galley = painter.layout(
-                        tip,
-                        egui::FontId::proportional(12.0),
-                        text_color,
-                        520.0,
-                    );
-                    let pad = egui::vec2(8.0, 6.0);
-                    let size = galley.size() + pad * 2.0;
-                    let mut origin = p + egui::vec2(14.0, 18.0);
-                    if origin.x + size.x > screen.max.x - 4.0 {
-                        origin.x = (p.x - size.x - 6.0).max(screen.min.x + 4.0);
-                    }
-                    if origin.y + size.y > screen.max.y - 4.0 {
-                        origin.y = (p.y - size.y - 8.0).max(screen.min.y + 4.0);
-                    }
-                    let rect = egui::Rect::from_min_size(origin, size);
-                    let visuals = ui.visuals();
-                    painter.rect_filled(
-                        rect,
-                        egui::Rounding::same(6.0),
-                        visuals.window_fill(),
-                    );
-                    painter.rect_stroke(
-                        rect,
-                        egui::Rounding::same(6.0),
-                        visuals.window_stroke(),
-                    );
-                    painter.galley(origin + pad, galley, text_color);
-                }
+                paint_table_tooltip(ui, &tip, pointer_pos, text_color);
             }
         });
         // Cờ reveal chỉ sống đúng một frame render (v0.1.14).
@@ -2705,13 +2661,82 @@ impl NhLogsApp {
     }
 
     fn render_turns(&mut self, ui: &mut egui::Ui) {
+        // v0.1.21 — hàng Lượt vẽ tay bằng painter trên lưới tọa độ CỐ
+        // ĐỊNH như bảng Requests (v0.1.8). Trước đó hàng Lượt dựng bằng
+        // layout ngang của egui: mỗi phần tử bắt đầu ngay sau phần tử
+        // trước nên badge client dài/ngắn khác nhau đẩy mọi cột sau lệch
+        // theo từng hàng (ảnh chụp 2026-12-14: turn/session/Loại/Giao
+        // thức/Tokens/badge lỗi không thẳng cột nào). Header và mọi hàng
+        // dùng chung một mảng xs; vùng mở rộng giữ widget thường.
         let mut toggle: Option<LogTurnItem> = None;
         let mut load_more: Option<LogTurnItem> = None;
         let mut open_child: Option<String> = None;
         let dark = ui.visuals().dark_mode;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let text_color = ui.visuals().text_color();
+        let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        let avail = ui.available_width();
+        // [nút, thời gian, client, request, loại, giao thức, tokens,
+        //  chi phí, độ trễ, nguồn lỗi/wire, tags]; cột Turn co giãn.
+        let fixed = [64.0f32, 118.0, 118.0, 76.0, 104.0, 86.0, 260.0, 66.0, 66.0, 210.0, 84.0];
+        let fixed_sum: f32 = fixed.iter().sum();
+        let turn_w = (avail - fixed_sum).max(200.0);
+        let widths = [
+            fixed[0], fixed[1], fixed[2], turn_w, fixed[3], fixed[4], fixed[5], fixed[6],
+            fixed[7], fixed[8], fixed[9], fixed[10],
+        ];
+        let headers = ["", "Thời gian", "Client", "Turn / Session", "Request", "Loại", "Giao thức", "Tokens / Cache", "Chi phí", "Độ trễ", "Nguồn lỗi", "Tags"];
+        const ROW_H: f32 = 25.0;
+        const HEADER_H: f32 = 22.0;
+        const PAD: f32 = 6.0;
+        let total_w: f32 = widths.iter().sum::<f32>().max(avail);
+        let mut xs = [0.0f32; 13];
+        for i in 0..12 {
+            xs[i + 1] = xs[i] + widths[i];
+        }
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for turn in &self.turns {
+            let font = egui::FontId::proportional(12.0);
+            let font_mono = egui::FontId::monospace(12.0);
+            let pointer_pos = ui.input(|inp| inp.pointer.hover_pos());
+            let mut tooltip: Option<String> = None;
+            // ---- Header (cùng xs với mọi hàng) ----
+            {
+                let (area, _) = ui.allocate_exact_size(egui::vec2(total_w, HEADER_H + 1.0), egui::Sense::hover());
+                let painter = ui.painter_at(area);
+                let head_row = egui::Rect::from_min_size(area.min, egui::vec2(total_w, HEADER_H));
+                for (i, h) in headers.iter().enumerate() {
+                    if h.is_empty() {
+                        continue;
+                    }
+                    let cell = egui::Rect::from_min_size(
+                        egui::pos2(area.min.x + xs[i], head_row.min.y),
+                        egui::vec2(widths[i], HEADER_H),
+                    );
+                    if matches!(i, 7 | 8 | 9) {
+                        painter.text(
+                            egui::pos2(cell.max.x - PAD, cell.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            *h,
+                            font.clone(),
+                            text_color,
+                        );
+                    } else {
+                        painter.text(
+                            egui::pos2(cell.min.x + PAD, cell.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            *h,
+                            font.clone(),
+                            text_color,
+                        );
+                    }
+                }
+                let sep_y = area.min.y + HEADER_H + 0.5;
+                painter.line_segment(
+                    [egui::pos2(area.min.x, sep_y), egui::pos2(area.min.x + total_w, sep_y)],
+                    egui::Stroke::new(1.0, sep_color),
+                );
+            }
+            for (idx, turn) in self.turns.iter().enumerate() {
                 let key = turn_key(turn);
                 let is_error = turn.turn_status == "error";
                 let fill = if is_error {
@@ -2721,102 +2746,281 @@ impl NhLogsApp {
                 };
                 let expanded = self.expanded_turn.as_deref() == Some(key.as_str());
                 let turn_pct = turn.cache_pct.or_else(|| format::calc_cache_pct(turn.input_tokens, turn.cached_tokens));
-                // Đợt v0.1.2b: hàng Lượt cũng mỏng như hàng Requests (25px) —
-                // margin dọc 1px + turn/session gộp 1 dòng (trước là khối
-                // dọc 2 dòng làm hàng phình ~40px).
-                egui::Frame::none().fill(fill).inner_margin(egui::Margin::symmetric(6.0, 1.0)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        // Nút chữ thay ký hiệu ▸/▾: Inter không có 2 glyph này
-                        // (render thành "?") — đã kiểm chứng bằng screenshot.
-                        if ui.small_button(if expanded { "Thu gọn" } else { "Mở rộng" }).clicked() {
-                            toggle = Some(turn.clone());
+                let (area, _) = ui.allocate_exact_size(egui::vec2(total_w, ROW_H + 1.0), egui::Sense::hover());
+                let painter = ui.painter_at(area);
+                let row = egui::Rect::from_min_size(area.min, egui::vec2(total_w, ROW_H));
+                if fill != Color32::TRANSPARENT {
+                    painter.rect_filled(row, egui::Rounding::ZERO, fill);
+                }
+                let cy = row.center().y;
+                let cell_of = |i: usize| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(area.min.x + xs[i], row.min.y),
+                        egui::vec2(widths[i], ROW_H),
+                    )
+                };
+                let mut tip_check = |cell: egui::Rect, text: String, tooltip: &mut Option<String>| {
+                    if tooltip.is_none() {
+                        if let Some(p) = pointer_pos {
+                            if cell.contains(p) && !text.is_empty() {
+                                *tooltip = Some(text);
+                            }
                         }
-                        ui.label(RichText::new(format::format_time_line(turn.started_at)).monospace().size(12.0));
-                        let full: &str = if turn.client_label.is_empty() { &turn.client_id } else { &turn.client_label };
-                        badge_ui(ui, &format::truncate_middle(full, 16, 7, 5), BadgeVariant::Info, full);
-                        ui.label(RichText::new(format!(
-                            "{} · session {}",
-                            format::truncate_middle(&turn.turn_id, 18, 10, 6),
-                            format::truncate_middle(&turn.session_id, 16, 7, 5)
-                        )).monospace().size(12.0))
-                            .on_hover_text(format!("turn {} · session {}", turn.turn_id, turn.session_id));
-                        ui.label(format!("{} request", format::format_number(turn.request_count)));
-                        for rt in &turn.request_types {
-                            chain_badge(ui, rt);
+                    }
+                };
+                // 0. Nút mở/thu gọn (vẽ tay, interact riêng)
+                {
+                    let cell = cell_of(0);
+                    let btn = egui::Rect::from_min_size(
+                        egui::pos2(cell.min.x + PAD, cy - 9.0),
+                        egui::vec2(widths[0] - PAD * 2.0, 18.0),
+                    );
+                    let resp = ui.interact(btn, egui::Id::new(("turn-toggle", idx)), egui::Sense::click());
+                    let bg = if resp.hovered() {
+                        ui.visuals().widgets.hovered.bg_fill
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    };
+                    painter.rect_filled(btn, egui::Rounding::same(4.0), bg);
+                    painter.text(
+                        btn.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if expanded { "Thu gọn" } else { "Mở rộng" },
+                        font.clone(),
+                        text_color,
+                    );
+                    if resp.clicked() {
+                        toggle = Some(turn.clone());
+                    }
+                }
+                // 1. Thời gian
+                {
+                    let cell = cell_of(1);
+                    painter.with_clip_rect(cell).text(
+                        egui::pos2(cell.min.x + PAD, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format::format_time_line(turn.started_at),
+                        font_mono.clone(),
+                        text_color,
+                    );
+                }
+                // 2. Client (badge)
+                {
+                    let cell = cell_of(2);
+                    let full: &str = if turn.client_label.is_empty() { &turn.client_id } else { &turn.client_label };
+                    let short = format::truncate_middle(full, 16, 7, 5);
+                    let (bg, fg) = variant_colors(BadgeVariant::Info, dark);
+                    badge_paint_at(&painter.with_clip_rect(cell), ui, egui::pos2(cell.min.x + PAD, cy), &short, bg, fg);
+                    tip_check(cell, full.to_string(), &mut tooltip);
+                }
+                // 3. Turn / Session (cắt theo pixel, tooltip đầy đủ)
+                {
+                    let cell = cell_of(3);
+                    let text = format!(
+                        "{} · session {}",
+                        format::truncate_middle(&turn.turn_id, 18, 10, 6),
+                        format::truncate_middle(&turn.session_id, 16, 7, 5)
+                    );
+                    let shown = elide_to_width(ui, &text, font_mono.clone(), widths[3] - PAD * 2.0);
+                    painter.with_clip_rect(cell).text(
+                        egui::pos2(cell.min.x + PAD, cy),
+                        egui::Align2::LEFT_CENTER,
+                        shown,
+                        font_mono.clone(),
+                        text_color,
+                    );
+                    tip_check(cell, format!("turn {} · session {}", turn.turn_id, turn.session_id), &mut tooltip);
+                }
+                // 4. Số request
+                {
+                    let cell = cell_of(4);
+                    painter.with_clip_rect(cell).text(
+                        egui::pos2(cell.min.x + PAD, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{} request", format::format_number(turn.request_count)),
+                        font.clone(),
+                        text_color,
+                    );
+                }
+                // 5. Loại (badge nối tiếp, clip ở mép ô)
+                {
+                    let cell = cell_of(5);
+                    let cp = painter.with_clip_rect(cell);
+                    let mut bx = cell.min.x + PAD;
+                    for rt in &turn.request_types {
+                        let v = badge::chain_variant(rt);
+                        let (bg, fg) = chain_colors(v, dark);
+                        bx += badge_paint_at(&cp, ui, egui::pos2(bx, cy), badge::chain_label(rt), bg, fg) + 4.0;
+                    }
+                }
+                // 6. Giao thức (badge)
+                {
+                    let cell = cell_of(6);
+                    match proto_badge_label_turn(turn) {
+                        Some(l) => {
+                            let bridged = l.contains('→') && !l.ends_with("→—");
+                            let (bg, fg) = variant_colors(if bridged { BadgeVariant::Info } else { BadgeVariant::Neutral }, dark);
+                            badge_paint_at(&painter.with_clip_rect(cell), ui, egui::pos2(cell.min.x + PAD, cy), &l, bg, fg);
                         }
-                        if let Some(l) = proto_badge_label_turn(turn) {
-                            badge_ui(ui, &l, BadgeVariant::Neutral, "");
+                        None => {
+                            painter.with_clip_rect(cell).text(
+                                egui::pos2(cell.min.x + PAD, cy),
+                                egui::Align2::LEFT_CENTER,
+                                "—",
+                                font.clone(),
+                                text_color,
+                            );
                         }
-                        ui.label(RichText::new(format!(
+                    }
+                }
+                // 7. Tokens / Cache — căn phải
+                {
+                    let cell = cell_of(7);
+                    painter.with_clip_rect(cell).text(
+                        egui::pos2(cell.max.x - PAD, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        format!(
                             "In {} | Out {} | Cache {} | {}",
                             format::format_tokens(turn.input_tokens),
                             format::format_tokens(turn.output_tokens),
                             format::format_tokens(turn.cached_tokens),
                             format::format_pct(turn_pct, 0)
-                        )).size(12.0));
-                        ui.label(format::format_vnd(turn.cost_vnd));
-                        if let Some(lat) = turn.latency_ms {
-                            ui.label(format::format_duration_ms(lat));
-                        }
-                        if let Some(b) = badge::turn_error_stage_badge(turn) {
-                            badge_ui(ui, &b.label, b.variant, &b.title);
-                        }
-                        if turn.drift_count.unwrap_or(0) > 0 {
-                            badge_ui(ui, &format!("⚠ Wire ({})", turn.drift_count.unwrap_or(0)), BadgeVariant::Warning, "");
-                        }
-                        for t in &turn.tags {
-                            badge_ui(ui, &t.tag, BadgeVariant::Neutral, "");
-                        }
-                    });
-                    if expanded {
-                        // vùng mở rộng: dòng tổng lượt + request con nạp đợt 10
-                        let cache_txt = format::format_pct(turn_pct, 0);
-                        ui.label(RichText::new(format!(
-                            "Tổng lượt: {} request · In {} · Cache {} ({}) · Out {} · Chi phí {}",
-                            format::format_number(turn.request_count),
+                        ),
+                        font.clone(),
+                        text_color,
+                    );
+                    tip_check(
+                        cell,
+                        format!(
+                            "Input: {} · Output: {} · Cache: {}",
                             format::format_number(turn.input_tokens),
-                            format::format_number(turn.cached_tokens),
-                            cache_txt,
                             format::format_number(turn.output_tokens),
-                            format::format_vnd(turn.cost_vnd)
-                        )).size(12.0).color(ui.visuals().weak_text_color()));
-                        if let Some(entry) = self.turn_children.get(&key) {
-                            for child in &entry.items {
-                                let cfe = child.outcome_category == "final_error";
-                                ui.horizontal(|ui| {
-                                    ui.add_space(24.0);
-                                    let (ct, _) = format::format_time_parts(child.timestamp);
-                                    ui.label(RichText::new(ct).size(12.0));
-                                    let hops = badge::parse_hops(&child.path_summary, cfe);
-                                    ui.label(RichText::new(badge::path_display(&hops)).size(12.0));
-                                    if let Some(b) = badge::error_stage_badge(&child.outcome_category, child.status_code, child.final_error_class.as_deref(), &child.final_error_message) {
-                                        badge_ui(ui, &b.label, b.variant, &b.title);
-                                    }
-                                    ui.label(RichText::new(format::token_breakdown_text(child)).size(12.0));
-                                    ui.label(format::format_vnd(child.cost_vnd));
-                                    if ui.small_button("Chi tiết").clicked() {
-                                        open_child = Some(child.request_id.clone());
-                                    }
-                                });
-                            }
-                            if let Some(e) = &entry.error {
-                                ui.colored_label(Color32::from_rgb(0xDC, 0x26, 0x26), format!("Lỗi tải request con: {e}"));
-                            }
-                            let remaining = crate::models::turn_next_batch(entry.items.len() as i64, entry.total);
-                            if entry.loading {
-                                ui.label("Đang tải request con…");
-                            } else if remaining > 0 {
-                                let total_left = entry.total - entry.items.len() as i64;
-                                if ui.button(format!("Hiện thêm {} (còn {})", remaining, total_left)).clicked() {
-                                    load_more = Some(turn.clone());
-                                }
-                            }
-                        } else {
-                            ui.label("Đang tải request con…");
-                        }
+                            format::format_number(turn.cached_tokens)
+                        ),
+                        &mut tooltip,
+                    );
+                }
+                // 8. Chi phí — căn phải
+                {
+                    let cell = cell_of(8);
+                    painter.with_clip_rect(cell).text(
+                        egui::pos2(cell.max.x - PAD, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        format::format_vnd(turn.cost_vnd),
+                        font.clone(),
+                        text_color,
+                    );
+                }
+                // 9. Độ trễ — căn phải
+                {
+                    let cell = cell_of(9);
+                    let text = match turn.latency_ms {
+                        Some(lat) => format::format_duration_ms(lat),
+                        None => "—".to_string(),
+                    };
+                    painter.with_clip_rect(cell).text(
+                        egui::pos2(cell.max.x - PAD, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        text,
+                        font.clone(),
+                        text_color,
+                    );
+                }
+                // 10. Nguồn lỗi + Wire (badge tại x cố định của cột)
+                {
+                    let cell = cell_of(10);
+                    let cp = painter.with_clip_rect(cell);
+                    let mut bx = cell.min.x + PAD;
+                    if let Some(b) = badge::turn_error_stage_badge(turn) {
+                        let (bg, fg) = variant_colors(b.variant, dark);
+                        bx += badge_paint_at(&cp, ui, egui::pos2(bx, cy), &b.label, bg, fg) + 5.0;
+                        tip_check(cell, b.title.clone(), &mut tooltip);
                     }
-                });
-                ui.separator();
+                    if turn.drift_count.unwrap_or(0) > 0 {
+                        let (bg, fg) = variant_colors(BadgeVariant::Warning, dark);
+                        badge_paint_at(&cp, ui, egui::pos2(bx, cy), &format!("⚠ Wire ({})", turn.drift_count.unwrap_or(0)), bg, fg);
+                    }
+                }
+                // 11. Tags (badge nối tiếp, clip ở mép ô)
+                {
+                    let cell = cell_of(11);
+                    let cp = painter.with_clip_rect(cell);
+                    let mut tx = cell.min.x + PAD;
+                    for t in &turn.tags {
+                        let (bg, fg) = variant_colors(BadgeVariant::Neutral, dark);
+                        tx += badge_paint_at(&cp, ui, egui::pos2(tx, cy), &t.tag, bg, fg) + 4.0;
+                    }
+                }
+                let by = row.max.y + 0.5;
+                painter.line_segment(
+                    [egui::pos2(area.min.x, by), egui::pos2(area.min.x + total_w, by)],
+                    egui::Stroke::new(1.0, sep_color),
+                );
+                // Bấm cả hàng = mở/thu gọn lượt (nút Mở rộng vẫn giữ);
+                // nút đã đặt toggle thì không đặt lại để tránh mở-rồi-đóng.
+                let row_resp = ui.interact(row, egui::Id::new(("turn-row", idx)), egui::Sense::click());
+                if row_resp.clicked() && toggle.is_none() {
+                    toggle = Some(turn.clone());
+                }
+                if expanded {
+                    // vùng mở rộng: dòng tổng lượt + request con nạp đợt 10
+                    let cache_txt = format::format_pct(turn_pct, 0);
+                    ui.label(RichText::new(format!(
+                        "Tổng lượt: {} request · In {} · Cache {} ({}) · Out {} · Chi phí {}",
+                        format::format_number(turn.request_count),
+                        format::format_number(turn.input_tokens),
+                        format::format_number(turn.cached_tokens),
+                        cache_txt,
+                        format::format_number(turn.output_tokens),
+                        format::format_vnd(turn.cost_vnd)
+                    )).size(12.0).color(ui.visuals().weak_text_color()));
+                    if let Some(entry) = self.turn_children.get(&key) {
+                        for child in &entry.items {
+                            let cfe = child.outcome_category == "final_error";
+                            let child_row = ui.horizontal(|ui| {
+                                ui.add_space(24.0);
+                                let (ct, _) = format::format_time_parts(child.timestamp);
+                                ui.label(RichText::new(ct).size(12.0));
+                                let hops = badge::parse_hops(&child.path_summary, cfe);
+                                ui.label(RichText::new(badge::path_display(&hops)).size(12.0));
+                                if let Some(b) = badge::error_stage_badge(&child.outcome_category, child.status_code, child.final_error_class.as_deref(), &child.final_error_message) {
+                                    badge_ui(ui, &b.label, b.variant, &b.title);
+                                }
+                                ui.label(RichText::new(format::token_breakdown_text(child)).size(12.0));
+                                ui.label(format::format_vnd(child.cost_vnd));
+                                if ui.small_button("Chi tiết").clicked() {
+                                    open_child = Some(child.request_id.clone());
+                                }
+                            });
+                            // Bấm cả hàng request con = mở panel chi tiết.
+                            let child_resp = ui.interact(
+                                child_row.response.rect,
+                                egui::Id::new(("turn-child", &child.request_id)),
+                                egui::Sense::click(),
+                            );
+                            if child_resp.clicked() {
+                                open_child = Some(child.request_id.clone());
+                            }
+                        }
+                        if let Some(e) = &entry.error {
+                            ui.colored_label(Color32::from_rgb(0xDC, 0x26, 0x26), format!("Lỗi tải request con: {e}"));
+                        }
+                        let remaining = crate::models::turn_next_batch(entry.items.len() as i64, entry.total);
+                        if entry.loading {
+                            ui.label("Đang tải request con…");
+                        } else if remaining > 0 {
+                            let total_left = entry.total - entry.items.len() as i64;
+                            if ui.button(format!("Hiện thêm {} (còn {})", remaining, total_left)).clicked() {
+                                load_more = Some(turn.clone());
+                            }
+                        }
+                    } else {
+                        ui.label("Đang tải request con…");
+                    }
+                }
+            }
+            if let Some(tip) = tooltip {
+                paint_table_tooltip(ui, &tip, pointer_pos, text_color);
             }
         });
         if let Some(turn) = toggle {
@@ -3493,6 +3697,46 @@ impl NhLogsApp {
 
 /// Hàng nút Dịch + bản dịch dưới một thông báo lỗi (v0.1.20).
 /// Bấm nút mới dịch; bản dịch hiện dưới bản gốc, giữ nguyên bản gốc.
+/// Tooltip bảng tự sơn bằng painter (v0.1.14, dùng chung Requests/Lượt):
+/// đo galley bằng font thật, wrap tối đa 520px, lật phía khi chạm mép
+/// màn hình. Không dùng show_tooltip_at_pointer: Area của egui nhớ kích
+/// thước theo id và label wrap theo bề rộng nhớ đó, tạo vòng lặp tự
+/// khoá khiến tooltip kẹt ở bề rộng hẹp sau một lần hover sát mép phải.
+fn paint_table_tooltip(
+    ui: &egui::Ui,
+    tip: &str,
+    pointer_pos: Option<egui::Pos2>,
+    text_color: Color32,
+) {
+    if let Some(p) = pointer_pos {
+        let screen = ui.ctx().screen_rect();
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("table-tip-layer"),
+        ));
+        let galley = painter.layout(
+            tip.to_string(),
+            egui::FontId::proportional(12.0),
+            text_color,
+            520.0,
+        );
+        let pad = egui::vec2(8.0, 6.0);
+        let size = galley.size() + pad * 2.0;
+        let mut origin = p + egui::vec2(14.0, 18.0);
+        if origin.x + size.x > screen.max.x - 4.0 {
+            origin.x = (p.x - size.x - 6.0).max(screen.min.x + 4.0);
+        }
+        if origin.y + size.y > screen.max.y - 4.0 {
+            origin.y = (p.y - size.y - 8.0).max(screen.min.y + 4.0);
+        }
+        let rect = egui::Rect::from_min_size(origin, size);
+        let visuals = ui.visuals();
+        painter.rect_filled(rect, egui::Rounding::same(6.0), visuals.window_fill());
+        painter.rect_stroke(rect, egui::Rounding::same(6.0), visuals.window_stroke());
+        painter.galley(origin + pad, galley, text_color);
+    }
+}
+
 fn translate_cache_key(provider: &str, text: &str) -> String {
     format!("{provider}\n{text}")
 }

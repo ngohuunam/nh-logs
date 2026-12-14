@@ -641,3 +641,9 @@ kèm mục CHANGELOG trong cùng luồng bump/commit/push/tag; SPEC và README
 được rà soát trong cùng phiên mỗi khi hành vi hoặc stack thay đổi.
 M1-REPORT.md là báo cáo triển khai nội bộ, không thuộc bộ tài liệu
 phát hành.
+
+## 36. Màn Lượt lệch cột + bấm không mở chi tiết (2026-12-14)
+
+Báo lỗi kèm ảnh chụp v0.1.20 màn Lượt: mọi cột lệch theo độ dài badge client từng hàng; bấm vào hàng không mở panel chi tiết. Nguyên nhân: render_turns vẫn dùng layout ngang của egui (bảng Requests đã vẽ tay từ v0.1.8 nhưng Lượt không được áp cùng luật), và tương tác chỉ nằm ở nút Mở rộng/Chi tiết nhỏ.
+
+Khắc phục: render_turns viết lại vẽ tay trên lưới tọa độ cố định (header + mọi hàng chung mảng xs, clip cứng từng ô, badge nguồn lỗi tại cột cố định, tooltip dùng chung paint_table_tooltip trích từ render_table); bấm cả hàng lượt mở/thu gọn, bấm cả hàng request con mở panel chi tiết. Kiểm chứng: build sạch, test 67/67, smoke Xvfb — cột thẳng hàng (shots/v0221-turns-grid-crop.png), bấm hàng mở rộng (v0221-turns-expanded-crop.png), bấm hàng con mở panel (v0221-child-detail5-crop.png). Lưu ý kiểm chứng: stub thiếu chi tiết cho request con của lượt (404) khiến panel đóng ngay theo đúng luật A4 lỗi; đã bổ sung stub tổng hợp chi tiết cho id req-turn-* (chỉ local). SPEC §4 và CHANGELOG (mục Chưa phát hành) cập nhật cùng phiên.

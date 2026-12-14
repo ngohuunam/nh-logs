@@ -1,14 +1,28 @@
 # CHANGELOG — nh-logs
 
-Lịch sử phát hành của nh-logs. Asset của mỗi bản:
-`nh-logs-v<x.y.z>-windows-x64.exe`. Đặc tả kỹ thuật hiện hành:
-[SPEC.md](SPEC.md).
+Lịch sử thay đổi theo [báo cáo triển khai](M1-REPORT.md). Các mục từ
+v0.1.2 đến v0.1.20 dùng ngày phát hành ghi trong báo cáo (§13–34).
+Các kết quả kiểm thử dưới đây thuộc từng đợt triển khai.
+Xem [SPEC.md](SPEC.md) để biết hành vi hiện tại.
 
 Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, tại thời
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.21 — 2026-12-14
+
+- Màn Lượt vẽ tay theo lưới cột cố định như màn Request (header + mọi
+  hàng chung một mảng tọa độ cột, clip cứng từng ô, tooltip tự vẽ) —
+  trước đó hàng Lượt dùng layout ngang nên cột lệch theo độ dài badge
+  từng hàng.
+- Bấm cả hàng lượt để mở/thu gọn; bấm cả hàng request con để mở panel
+  chi tiết (trước đó chỉ nút nhỏ mới có tác dụng).
+
 ## v0.1.20 — 2026-12-11
+
+Theo báo cáo §34, [bản phát hành v0.1.20](https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.20)
+ứng với commit `96175158e001da80c9f1bcd26eef0fc7a4145102`. CI lần 21
+thành công. Tệp `nh-logs-v0.1.20-windows-x64.exe` có 4.084.736 byte.
 
 - Nút **Dịch** dưới thông báo lỗi trong panel chi tiết (banner lỗi cuối +
   lỗi từng attempt): bấm mới dịch sang tiếng Việt, bản dịch hiện dưới bản
@@ -85,7 +99,6 @@ Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
   (sửa lỗi × vừa tắt vừa mở chi tiết).
 - **Toast dự phòng theo diff**: SSE đứt vẫn bắn toast từ dòng final_error
   mới ở trang 1 (chống trùng theo request_id), kèm log chẩn đoán.
- 
 
 ## v0.1.12 — 2026-12-09
 
@@ -112,7 +125,6 @@ Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
   kích thước cửa sổ (tự ghi gộp tối đa 1 lần/2 giây).
 - Cột Giao thức nới 62→86px (badge RESP→OAI hết clip), vùng badge 232px.
 - Toàn bảng một cỡ chữ 12; startup hide watcher canh giấu cửa sổ 5ms.
- 
 
 ## v0.1.8 — 2026-12-09
 
@@ -148,7 +160,6 @@ Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
   ticket mới + backoff 1/2/4/8 giây, keepalive nuôi liveness.
 - Tray pump riêng đánh thức egui; double-click tray hiện cửa sổ; nút
   Thoát trong Cấu hình; mở Web UI bằng `rundll32 url.dll,FileProtocolHandler`.
- 
 
 ## v0.1.2 — 2026-12-07
 
@@ -159,12 +170,17 @@ Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
   `Origin` + `Sec-Fetch-Site` same-origin (thiếu là daemon trả 403),
   poll dự phòng 10 giây khi SSE mất.
 
-## v0.1.1 — 2026-12-07
+## v0.1.1 — logo hoàn thành ngày 2026-12-07
+
+Báo cáo §12 ghi nhận [bản phát hành v0.1.1](https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.1)
+và tệp Windows. Ngày phát hành cụ thể là `NOT_VERIFIED`.
 
 - Logo nh-logs (theo logo NH Router, cột phải tách ba đoạn như dòng log)
   gắn icon cửa sổ/tray/exe (8 size trong PE).
 
-## v0.1.0 — 2026-12-07
+## v0.1.0 — hoàn thành M1–M4 ngày 2026-12-07
+
+Báo cáo §11 ghi ngày hoàn thành. Ngày phát hành v0.1.0 là `NOT_VERIFIED`.
 
 - Bản đầu: M1–M4 trong một đợt — bảng Requests + chip outcome + lọc +
   phân trang, panel chi tiết + Wire 4 chặng + diagnostics + sao chép,
@@ -173,4 +189,3 @@ Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 - Stack chốt từ đầu và giữ tới nay: eframe/egui 0.29 glow-only, reqwest
   blocking + rustls, thread nền std + mpsc (không tokio), config JSON
   (không TOML). CI GitHub Actions build Windows theo tag `v*`.
- 
