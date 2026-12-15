@@ -64,7 +64,7 @@ impl ToastGrouper {
 /// Nội dung toast cho 1 final_error (SPEC §9.1):
 /// `HH:MM:SS · <client> · <model> · <badge nguồn lỗi>` + dòng path rút gọn.
 pub fn toast_title(item: &RequestLoggedEvent) -> String {
-    let (time, _) = crate::format::format_time_parts(item.timestamp);
+    let (time, _) = crate::format::format_time_parts(item.timestamp.unwrap_or(0.0));
     let client = if !item.client_label.is_empty() {
         item.client_label.as_str()
     } else if !item.client_id.is_empty() {
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn title_format() {
         let mut it = ev("r1");
-        it.timestamp = 1_735_689_600.0; // 07:00:00 +07
+        it.timestamp = Some(1_735_689_600.0); // 07:00:00 +07
         it.client_label = "Claude Code".into();
         it.model_id = "claude-sonnet-4-5".into();
         it.status_code = 502;

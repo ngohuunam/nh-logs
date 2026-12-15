@@ -338,6 +338,13 @@ fn run_self_test(args: &[String]) -> i32 {
     // ---- v0.1.2: SSE hỏng (stub control) -> cổng poll dự phòng mở ----
     book.case("v12-sse-fail-fallback", self_test_sse_fail(&base), "events 500 -> should_fallback_poll = true");
 
+    // ---- sseins-a: payload SSE đầy đủ -> dòng chèn vẽ đủ tokens/đường đi;
+    // payload thiếu (daemon cũ) -> không dựng được dòng (fallback). ----
+    {
+        let (ok, detail) = self_test_sseins_payload();
+        book.case("sseins-full-payload-row", ok, &detail);
+    }
+
     // ---- M4: SSE — ticket, connected + request_logged, server đóng ----
     book.case("m4-sse", self_test_sse(&base), "connected + request_logged + đóng stream");
 
@@ -497,4 +504,49 @@ fn self_test_sse(base: &str) -> bool {
     }
     println!("sse detail: connected={got_connected} request_logged={got_logged} closed={closed}");
     got_connected && got_logged && closed
+}
+
+/// sseins-a: parse payload `request_logged` ĐẦY ĐỦ của stub burst (đúng
+/// shape daemon mới) -> `to_row` dựng được dòng và render-hàm hiển thị
+/// đủ tokens/đường đi. Payload kiểu daemon cũ (thiếu timestamp/tokens)
+/// -> `to_row() == None` (đường fallback throttle xử lý). Không cần mạng.
+fn self_test_sseins_payload() -> (bool, String) {
+    let full = r#"{"id":7000,"request_id":"req-sseins-burst-0","trace_id":"trace-burst-0","session_id":"sess-burst","turn_id":"turn-burst","client_id":"claude-code","client_label":"Claude Code","provider_id":"prov-a","leg_id":"A-1","model_id":"claude-sonnet-4-5","request_type":"TEXT_TOOL","src_proto":"anthropic","protocol":"openai","timestamp":1797348300.0,"outcome_category":"success","status_code":200,"final_error_class":null,"final_error_message":"","path_summary":"A-1 -> B-1","input_tokens":48200,"output_tokens":1200,"cached_tokens":36200,"total_tokens":49400,"cost_vnd":12500.0,"latency_ms":1234.0,"warning_count":0,"drift_count":0,"config_version":7,"tags":[{"tag":"stub-live"}],"limit_usage":[]}"#;
+    let ev: models::RequestLoggedEvent = match serde_json::from_str(full) {
+        Ok(v) => v,
+        Err(e) => return (false, format!("parse full payload lỗi: {e}")),
+    };
+    let old = r#"{"id":1,"request_id":"req-old","trace_id":"t","session_id":"s","turn_id":"u","client_id":"c","provider_id":"p","leg_id":"A-1","model_id":"m","request_type":"TEXT_TOOL","src_proto":"anthropic","protocol":"openai","outcome_category":"success","status_code":200,"final_error_class":null,"cost_vnd":100.0,"latency_ms":10.0,"warning_count":0,"drift_count":0,"config_version":3}"#;
+    let ev_old: models::RequestLoggedEvent = match serde_json::from_str(old) {
+        Ok(v) => v,
+        Err(e) => return (false, format!("parse old payload lỗi: {e}")),
+    };
+    let row = ev.to_row();
+    let ok_row = row.as_ref().is_some_and(|r| {
+        r.input_tokens == 48_200
+            && r.output_tokens == 1_200
+            && r.cached_tokens == 36_200
+            && r.path_summary == "A-1 -> B-1"
+            && r.leg_id == "A-1"
+    });
+    let tokens_text = row
+        .as_ref()
+        .map(|r| format::token_breakdown_text(r))
+        .unwrap_or_default();
+    let time_text = row
+        .as_ref()
+        .map(|r| format::format_time_line(r.timestamp))
+        .unwrap_or_default();
+    let ok = ok_row
+        && tokens_text.contains("48,2k")
+        && tokens_text.contains("36,2k")
+        && ev_old.to_row().is_none()
+        && !ev_old.is_full_row_payload();
+    (
+        ok,
+        format!(
+            "row_tokens={tokens_text} time={time_text} path=A-1 -> B-1 old_none={}",
+            ev_old.to_row().is_none()
+        ),
+    )
 }

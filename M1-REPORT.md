@@ -745,3 +745,204 @@ ngược khi người dùng cuộn sang bản khác.
 Nếu `changelog_seen_version` khác phiên bản chạy (kể cả khi trường
 này chưa có), tự hiện ở giao diện đầy đủ. Đóng bằng × hoặc Esc ghi
 phiên bản vào cấu hình; Esc không đóng panel chi tiết bên dưới.
+
+### Phát hành v0.1.25 (2026-12-15)
+
+Changelog trong app (changelog-a chết provider, changelog-b kế
+nhiệm verdict SPEC/QUALITY PASS, 88/88). Owner ra lệnh cắt
+17:12 +07. Bump một lần 0.1.24→0.1.25, push base a77cfc5,
+commit/tag b2c8595111d14140505c24b158795820d8c0df88, CI run
+49516245839 completed/success, asset
+nh-logs-v0.1.25-windows-x64.exe 4.221.952 bytes, sha256
+f618b7651691baae2e52e625594b0aa9eceb4201fa311beeb24a1808b35477d3.
+Chưa xác nhận chạy thật trên Windows.
+
+## 42. Chống bão tải lại: cổng gộp tự động 2 giây cho tab đang mở (2026-12-15, chưa phát hành)
+
+Chủ báo 2026-12-15 20:43 +07: "khi nhiều req, log làm treo nh router" —
+nhiều request thì nh-logs làm treo NH Router.
+
+### Gốc rễ (đọc code v0.1.25)
+
+Mỗi sự kiện SSE `request_logged` khớp tab đang mở kích hoạt
+`start_load()` ngay (đường `LiveAction::Reload` trong `handle_sse`),
+không throttle, không gộp ngoài cơ chế tải-bù-khi-xong sẵn có. Một lần
+tải tab đang mở gồm: health (`GET /health`) + bảng (`GET
+/api/logs/requests` hoặc `/api/logs/turns`, fan-out từng client đã chọn
+khi chọn nhiều — chunks tối đa 6 luồng song song trong `api/multi.rs`)
++ facets (`GET /api/logs/facets`, riêng chế độ Requests). Traffic cao =
+bão truy vấn dội vào daemon/SQLite từ 100 sự kiện/giây trở lên. Tab nền
+đã có throttle 10 giây (v0.1.24); tab đang mở thì không.
+
+### Đã sửa (`src/app.rs`)
+
+- Sự kiện SSE chỉ đánh dấu cần tải lại (`auto_pending`); tải thật qua
+  cổng thuần `auto_load_decision`: tối đa 1 lần/2 giây/tab và không tải
+  chồng khi lần tải trước chưa xong. Xong mà còn dấu thì tải tiếp một
+  lần. Dữ liệu tươi trong vòng ~2 giây.
+- Health chỉ đi kèm tải tay trên tab đang mở (nút Tải lại, đổi lọc/trang,
+  đổi tab, phím tắt, lần tải đầu lúc khởi động). Tải tự động, poll và tải
+  nền không gọi health; facets đi kèm đúng lần tải đã gộp.
+- Thao tác tay tải ngay không qua cổng 2 giây; generation guard hiện tại
+  giữ nguyên — lần tải tay mới nhất thắng.
+- Poll dự phòng khi SSE chết giữ nhịp 10 giây, đi qua cùng cổng gộp.
+- Trần tải bảng đồng thời toàn app là 2 (một tải tab đang xem + một tải
+  nền/tay kế tiếp). Quá trần thì xếp hàng gộp theo tab; bộ đếm được nhả
+  ngay khi kết quả bảng về, kể cả kết quả bị bỏ vì cũ/đã đóng tab.
+- Không đổi luật pill/dirty, không đổi throttle tab nền 10 giây, không
+  tăng tần suất poll, không sửa daemon.
+
+### Kiểm chứng
+
+- `cargo test --release`: 91/91 PASS (88 cũ + 3 mới: 100 sự kiện trong
+  1 giây → tối đa 1 lần tải; đang tải dở không chồng và tải bù sau khi
+  qua khoảng giãn; tải tay tải ngay + health chỉ theo tải tay).
+- Đo bằng stub đếm GET (`results/stub-throttle-measure.py`, bản sửa của
+  `scripts/stub_server.py` để bắn burst 100 `request_logged` giãn 10ms
+  theo lệnh điều khiển): cùng một kịch bản, cửa sổ 10 giây. Trước
+  (v0.1.25): requests 22, health 22, facets 22. Sau: requests 2, health
+  0, facets 2 (100/100 sự kiện tới nơi). Lưu ý cả hai đều có đúng 1
+  requests + 1 health + 1 facets của lần tải khởi động cộng thêm 1
+  requests của `discover_clients` trước lúc reset đếm.
+- GUI chạy dưới Xvfb với stub trong lúc đo: không crash, stderr rỗng.
+  Không đổi UI nên không chụp ảnh đối chiếu.
+- Chưa xác nhận trên Windows thật và daemon thật: độ trễ tải chậm trên
+  daemon thật (đang tải dở lâu) được phủ bởi unit test cổng, không đo
+  bằng stub có độ trễ.
+
+### Bổ sung throttle-b (2026-12-15, verdict throttle-a SPEC/QUALITY ISSUE)
+
+- Verdict throttle-a chỉ ra `finish_tab_load` đổi điều kiện tải bù từ
+  dirty (`pending` do `finish_load` trả) sang chỉ `auto_pending`, làm
+  mất tải bù dirty-only ở các đường không qua `note_auto_event`
+  (ví dụ tab nền dirty chuyển sang đang mở/kích hoạt tải, hoặc dirty
+  đặt trực tiếp khác đường SSE).
+- Đã sửa: `finish_tab_load` nay dùng `pending` thật và gọi
+  `Tab::merge_dirty_follow_up(pending, failed)` — khi tải không lỗi,
+  dirty tích lũy trong lúc tải hợp nhất thành `auto_pending` và tải bù
+  vẫn qua cổng 2 giây/không chồng (`take_auto_load`/`try_auto_reloads`,
+  hẹn repaint như cũ). Khi tải lỗi, không hợp nhất (giữ nguyên đường
+  lỗi cũ: `finish_load` giữ dirty qua `refreshing_dirty`, không tự tạo
+  vòng lặp khi thiếu SSE mới). Không đổi luật pill/dirty, throttle nền
+  10 giây, trần đồng thời 2 hay health-theo-tải-tay.
+- Kiểm chứng: 3 test khóa mới trong `tab_live_tests` —
+  `dirty_only_follow_up_is_not_lost_and_respects_2s_gate`,
+  `dirty_only_burst_stays_within_one_per_2s_and_manual_is_immediate`
+  (bão 100 dirty-only vẫn ≤1 lần/2 giây; tay tải ngay), và
+  `failed_load_keeps_dirty_without_follow_up_loop`.
+  `cargo test --release`: 94/94 PASS (91 cũ không đổi + 3 mới; số đo
+  stub throttle-a 100 sự kiện/10 giây 22/22/22 → 2/0/2 vẫn giữ nguyên
+  vì đường sự kiện chính không đổi — không đo lại stub ở lượt này).
+- SPEC mục 3.3 và CHANGELOG (Chưa phát hành > Hiệu năng) đã cập nhật
+  hành vi tải bù dirty-only qua cổng 2 giây này.
+
+## 43. Chèn dòng từ payload SSE, không gọi API (2026-12-15, chưa phát hành)
+
+Chủ yêu cầu 2026-12-15 21:38 +07: SSE gửi toàn bộ payload thì không
+được gọi API nữa để làm mới dòng; rớt kết nối thì reconnect rồi đối
+chiếu một lần, không đối chiếu định kỳ. Daemon NH Router v0.8.24 hiện
+gửi 19 trường trong `request_logged`; phía daemon đang được yêu cầu bổ
+sung `timestamp`, `client_label`, các trường token
+(input/output/cached/cache_write/reasoning), `path_summary`,
+`final_error_message`, `limit_usage`, `tags` đúng hình dạng item list.
+Đợt này chỉ sửa phía nh-logs; chưa commit/push/bump/tag/release.
+
+### Đã sửa
+
+- `src/models.rs`: `RequestLoggedEvent` nhận đủ trường payload đầy đủ
+  (mọi trường serde default, daemon cũ vẫn parse). Timestamp/token giữ
+  dạng `Option` để phân biệt vắng mặt với 0 thật; `cache_write` nhận
+  alias `cache_write_tokens`; `tags` chịu cả `[{"tag":...}]` lẫn
+  `["..."]`. Hàm thuần `is_full_row_payload` (đủ khi có `request_id`,
+  timestamp hữu hạn > 0 và ít nhất một trường token hiện diện) và
+  `to_row` dựng `LogRequestItem` (total suy ra khi thiếu), thiếu thì
+  `None`.
+- `src/app.rs`: `Tab::matches_filter_for_insert` chỉ cho chèn khi chắc
+  chắn khớp bộ lọc tab ở trang 1 (outcome gồm alias "200"/
+  "gate_blocked_only", tập client, leg qua `leg_id` hoặc đoạn
+  `path_summary`, loại request; lớp lỗi/cache/tag/triage suy được từ
+  payload; giao thức không có bộ lọc tab riêng). `try_insert_live`
+  chèn đầu `items`, cắt đuôi theo `page_size`, `total + 1`, chống trùng
+  theo `request_id`, không đụng selection/panel. `live_action` thêm
+  nhánh `Insert` cho tab đang mở (không chèn khi đang tải dở). Tab nền:
+  `try_insert_live_background` chỉ khi đã load trang 1; đã chèn thì giữ
+  đếm lỗi chưa xem và không đặt `dirty` thêm, chưa tải trang 1 giữ
+  nguyên semantics badge/dirty cũ. Không khớp thì chỉ badge như cũ.
+- Payload thiếu trường (daemon cũ): giữ đường throttle 2 giây hiện tại
+  làm fallback (`Reload` qua cổng), không hồi quy bão truy vấn.
+- Reconnect: `ReconnectTracker` thuần theo dõi Live -> Down -> Live;
+  đúng lần nối lại sau một đợt mất kết nối mới đối chiếu API một lần
+  cho tab đang mở qua cổng throttle (`request_auto_reload`), chỉ khi
+  LIVE bật, không tạm dừng, trang 1, ô tìm trống. Không đối chiếu
+  định kỳ; nối đầu và byte tiếp theo không sinh đối chiếu. Poll dự
+  phòng 10 giây khi đang mất kết nối giữ nguyên.
+- Pill/dirty/toast/selection giữ nguyên; đường diff-toast khi tải mang
+  thêm trường để dựng event đầy đủ.
+
+### Stub sửa local trong repo (ghi rõ)
+
+`scripts/stub_server.py` (bản sửa đo lường, mặc định hành vi cũ nguyên
+vẹn khi không bật): đếm GET `/api/logs/requests|turns|facets` với
+`GET /__control?reset=1` / `?stats=1`; lệnh POST `/__control`
+`{"sseins_burst": true, "sseins_burst_count": N}` arm burst phát N
+`request_logged` payload ĐẦY ĐỦ giãn 10ms trên stream kế tiếp và giữ
+stream mở ~12 giây.
+
+### Kiểm chứng
+
+- `cargo test --release`: 105/105 PASS (94 cũ + 11 mới: dựng item
+  đủ/thiếu trường + alias/tags, khớp lọc, chèn cắt đuôi chống trùng,
+  fallback khi thiếu, tab nền chỉ chèn sau khi đã load trang 1 và giữ
+  badge, giữ `selected_id` hai chế độ ở tầng dữ liệu, cổng lớp lỗi/
+  cache/triage, tracker reconnect đúng một lần mỗi đợt mất).
+- `cargo build --release`: PASS; `--self-test` trên stub: toàn bộ case
+  PASS, gồm case mới `sseins-full-payload-row` (dòng dựng từ payload
+  đầy đủ render đủ `In 48,2k | Out 1,2k | Cache 36,2k | 75%`, giờ và
+  đường đi `A-1 -> B-1`; payload daemon cũ cho `None`).
+- Đo bão sự kiện headless (`results/sseins-headless-measure.py`, kết
+  quả `results/sseins-headless-out.json`): tải đầu + reset đếm, nhận
+  100/100 sự kiện burst payload đầy đủ, chèn 100, cắt đuôi 55, tổng
+  5 -> 105, GET `/api/logs` phát sinh trong lúc nhận = 0. Lưu ý trung
+  thực: phép đo này mô phỏng logic chèn bằng Python trên cùng
+  payload/stream của stub. Lượt đo GUI Xvfb không chạy được trong VM
+  lượt này: tiến trình GUI dừng ngay khi khởi động vì thiếu thư viện
+  hệ thống `libxkbcommon-x11.so` (đã thử tải `.deb` để `LD_LIBRARY_PATH`
+  nhưng `xkbcommon-dl` vẫn không nạp được); ảnh chụp Xvfb trống không
+  được dùng làm bằng chứng dòng chèn. Bộ đếm của stub sống đã được xác
+  minh qua `--self-test` (3 GET khi chạy đủ case). Chưa xác nhận trên
+  Windows và daemon thật có payload mới; khi daemon gửi payload đầy đủ
+  thật, cùng kịch bản stub trên GUI thật phải cho GET `/api/logs` = 0
+  trong 10 giây bão sự kiện (trừ tải đầu) và dòng chèn hiển thị đủ
+  tokens/đường đi.
+- SPEC §3.3/§4, CHANGELOG (Chưa phát hành > Thêm mới) đã cập nhật.
+
+
+### Bổ sung bundle v0.8.25 (đính chính coordinator 2026-12-15 22:24 +07)
+
+Bản §43 ở trên là đợt phẳng (105/105). Đính chính tới sau đó yêu cầu
+parse đúng bundle daemon v0.8.25 (`request` cho bảng Requests,
+`prompt` cho bảng Lượt, `session` dòng phiên; fallback throttle chỉ
+khi thiếu bundle). Đợt bundle đã sửa tiếp: `RequestLoggedEvent` thêm
+`schema_version`/`published_at`/`request`/`prompt`/`session`,
+`normalize_with_bundle` chỉ điền trường phẳng đang trống,
+`to_row`/`to_turn_row` dùng thẳng bundle, tab Lượt chèn từ `prompt`
+chống trùng theo (session_id, turn_id). Kiểm chứng đợt bundle:
+`cargo test --release` 111/111 PASS (94 nền + 11 phẳng + 6 bundle),
+`sse.rs` thêm test parse block bundle. Đo GUI thật dưới Xvfb (đã bổ
+sung `libxkbcommon-x11`/`libxcb-xkb` từ .deb giải nén ở /tmp, ngoài
+repo): 20 dòng burst chèn đầu bảng đủ tokens/đường đi, tổng 25
+(`results/sseins-shot-burst1_001.png`); GET /api/logs trong cửa sổ
+10 giây đo được 6 (vòng 1) và 4 (vòng 2), không đạt 0 tuyệt đối —
+ISSUE mở (xem kết quả bổ sung), không kết luận đạt 0. SPEC §3.3 và
+CHANGELOG đã cập nhật wording bundle. Chưa kiểm chứng Windows/daemon
+thật. Không commit/push/bump/tag/release; không /api/clients; không
+đối chiếu định kỳ.
+
+
+### Truy nguồn GET còn lại (sseins-b, bổ sung §43)
+
+Lượt trước (bundle) đo GUI thật cho 6/4 GET trong cửa sổ 10 giây chưa truy nguồn. Lượt này stub ghi log từng GET `/api/logs` kèm thời điểm tuyệt đối/tương đối, bucket, đường dẫn, cộng vòng đời stream (`sse_open`/`sse_burst_sent`/`sse_close`), mốc đo (`/__control?mark=`, `?reset=1` xoá cả entries) và chế độ hold opt-in (stream giữ mở + keepalive 2 giây, burst giữa stream `sseins_burst_midstream`, đóng chủ động `sseins_hold_close`); mặc định hành vi cũ nguyên vẹn. Kịch bản `results/sseins-b-measure.py` (kết quả `results/sseins-b-measure.json`, ảnh `results/sseinsb-shot-burst1.png`):
+- Cửa sổ sạch: chờ tải đầu lắng (idle: seq đứng yên qua các lần kiểm cách 6 giây) rồi mới burst 20 bundle giữa stream — GET phát sinh trong cửa sổ 12 giây = **0** (ảnh: 20 dòng chèn đầu bảng đủ `In 48,2k | Out 1,2k | Cache 36,2k | 75%`, đường đi `A-1 -> B-1`, tổng 25). Burst 5 sau reconnect trong cửa sổ sạch kế tiếp cũng = **0**.
+- Trước cửa sổ sạch có đúng 3 GET tải đầu: `requests` trang 1 (tải đầu), `requests` `page_size=1000` (`discover_clients` có sẵn từ trước, ngoài cửa sổ), `facets` đi kèm tải đầu. Sự kiện cũ không bundle không xuất hiện vì stub ở hold không phát `body_second`.
+- Pha reconnect: đóng stream -> 1 cặp (requests+facets) ngay khi rớt (poll dự phòng 10 giây, đúng thiết kế) rồi stream mới mở -> đúng 1 cặp đối chiếu (log app `sse reconnected after loss — one-shot reconcile`), sau đó idle không thêm (tổng 4 GET trong cửa sổ reconnect 12 giây). Đây là đối chiếu một lần ĐÚNG thiết kế, nằm ngoài cửa sổ burst sạch.
+- Kết luận: không có GET do app gây trong cửa sổ burst sạch; không sửa hành vi app. Thêm test hồi quy `sseinsb_clean_burst_after_load_inserts_without_followup_load` chốt burst sạch không đặt dirty/auto_pending. `cargo test --release` **112/112 PASS** (111 + 1 mới; log `results/sseins-b-test.log`, đĩa trống ~9,0G trước cargo, tuần tự `CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2`). Không commit/push/bump/tag/release (version 0.1.25 giữ nguyên); không gọi `/api/clients`; không đối chiếu định kỳ; chưa kiểm chứng Windows/daemon thật v0.8.25.

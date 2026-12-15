@@ -9,6 +9,37 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.26 — 2026-12-16
+
+### Thêm mới
+
+- Dòng mới từ SSE được chèn thẳng vào bảng khi payload gửi đủ trường
+  vẽ dòng (bundle `request` cho bảng Requests, `prompt` cho bảng Lượt
+  của daemon v0.8.25; bản phẳng đủ timestamp/tokens cũng được): sự kiện khớp bộ lọc tab
+  đang mở ở trang 1 thì dựng dòng tại chỗ, chèn đầu trang, cắt đuôi
+  theo số dòng/trang, tổng +1 — không gọi API. Chống trùng theo mã
+  request. Tab nền đã tải trang 1 và khớp cũng chèn tương tự, giữ
+  nguyên số lỗi chưa xem. Payload thiếu trường (daemon cũ) giữ đường
+  gộp tải 2 giây hiện tại làm dự phòng.
+- SSE rớt kết nối rồi nối lại: đối chiếu API đúng một lần cho tab
+  đang mở qua cổng gộp 2 giây. Không đối chiếu định kỳ.
+- Đo tách nguồn (sseins-b): burst bundle trong cửa sổ sạch cho 0 GET
+  `/api/logs`; quanh reconnect chỉ có poll dự phòng lúc rớt + đối chiếu
+  đúng một lần sau khi nối lại (test chốt 112/112).
+
+### Hiệu năng
+
+- Tab đang mở không còn tải lại theo từng sự kiện LIVE: các sự kiện được
+  gộp lại và tải thật tối đa một lần mỗi 2 giây, không tải chồng khi lần
+  tải trước chưa xong. Tải tự động không còn gọi health mỗi lần (health
+  chỉ đi kèm thao tác tay và khởi động); facets đi kèm lần tải đã gộp.
+  Poll dự phòng 10 giây giữ nguyên nhịp nhưng đi qua cùng cổng gộp.
+  Thao tác tay vẫn tải ngay. Tổng số lần tải bảng đồng thời tối đa 2.
+  Đo bằng stub (100 sự kiện trong 10 giây): GET requests 22 → 2, health
+  22 → 0. Luật pill/dirty và throttle tab nền 10 giây không đổi.
+  Tải bù khi xong vẫn được giữ kể cả khi yêu cầu chỉ đến qua cờ dirty
+  (không qua đường đánh dấu tự động), vẫn qua cổng 2 giây, không chồng.
+
 ## v0.1.25 — 2026-12-15
 
 ### Thêm mới

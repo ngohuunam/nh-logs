@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.25**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.26**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -117,9 +117,18 @@ gian 1H/24H/7N/30N/60N/Tất cả ánh xạ sang `since_ts`.
 ### 3.3 Kênh LIVE (SSE)
 
 Bốn loại sự kiện: `connected`, `snapshot_reloaded`,
-`routing_committed`, `request_logged`. Payload `request_logged` gồm
-`id`, `request_id`, `session_id`, `turn_id`, `client_id`,
-`outcome_category`, `status_code`, `cost_vnd`.
+`routing_committed`, `request_logged`. Payload `request_logged` bản cũ
+gồm `id`, `request_id`, `session_id`, `turn_id`, `client_id`,
+`outcome_category`, `status_code`, `cost_vnd` (19 trường cùng
+`trace_id`, `provider_id`, `leg_id`, `model_id`, `request_type`,
+`src_proto`, `protocol`, `final_error_class`, `latency_ms`,
+`warning_count`, `drift_count`, `config_version`). Daemon v0.8.25 gửi kèm bundle đầy đủ: các trường
+phẳng trên cộng `schema_version`, `published_at`, `request` (dòng đầy
+đủ cho bảng Requests, đúng hình dạng item list), `prompt` (dòng Lượt)
+và `session` (dòng phiên). App parse đúng bundle này (`request` cho
+Requests, `prompt` cho Lượt), không tự chế hình dạng phẳng; trường
+phẳng chỉ bổ sung phần bundle thiếu khi chuẩn hoá trước mọi quyết
+định. Thiếu bundle, app giữ đường cổng gộp 2 giây như trước.
 
 `src/api.rs` đặt timeout kết nối SSE là 5 giây. `src/sse.rs` tính cả
 keepalive vào hoạt động của luồng. Khi kết nối đang ở trạng thái
@@ -135,11 +144,60 @@ không tăng pill. Các yêu cầu tự tải đến trong khi đang tải đư�
 thành một lần tải bù, không chặn hiển thị kết quả vừa về. Quy tắc này
 độc lập với việc làm mới tab nền (§4).
 
+Chèn dòng trực tiếp từ payload (sseins): khi payload gửi đủ trường vẽ
+dòng (bundle `request`/`prompt` của daemon v0.8.25, hoặc trường phẳng
+`timestamp` hữu hạn dương kèm ít nhất một trường token hiện diện;
+token bằng 0 thật vẫn đủ) và sự kiện chắc chắn khớp bộ lọc của tab
+đang mở — outcome (gồm alias "200"/"gate_blocked_only"), tập client,
+leg (khớp `leg_id` hoặc một đoạn của `path_summary` ở bảng Requests;
+bảng Lượt không suy được leg từ `prompt` nên có lọc leg thì không
+chèn), loại request; giao thức không có bộ lọc tab riêng nên mặc định
+qua; lớp lỗi, cache, tag và các cờ triage suy được từ payload — app
+dựng dòng ngay trong bộ nhớ (`LogRequestItem` cho Requests,
+`LogTurnItem` cho Lượt), chèn vào đầu trang 1, cắt đuôi theo số dòng
+mỗi trang, tăng tổng số thêm một và KHÔNG gọi API. Chống trùng theo
+`request_id` (Requests) hoặc `(session_id, turn_id)` (Lượt). Chèn chỉ
+xảy ra khi LIVE bật, không tạm dừng, ở trang 1, ô tìm trống và không
+đang tải dở (đang tải dở thì giữ đường tải bù qua cổng như cũ). Tab
+nền đã nạp trang 1 cũng chèn tương tự nếu khớp và giữ nguyên
+badge/dirty cho sự kiện không chèn được. Dòng chèn không đụng hàng
+đang chọn hai chế độ (Dính hàng tự theo `request_id` ở vòng vẽ; Cố
+định vị trí giữ nguyên số thứ tự) và không đổi panel đang mở. Payload
+thiếu bundle/trường vẽ dòng hoặc không khớp chắc chắn thì giữ nguyên
+đường cổng gộp 2 giây bên dưới làm phương án dự phòng — không hồi quy
+bão truy vấn, không đối chiếu định kỳ. Khi SSE nối lại thành công sau
+một đợt mất kết nối, app đối chiếu API đúng một lần cho tab đang mở
+qua cùng cổng gộp; lần nối đầu tiên không đối chiếu.
+
+Tải lại tự động của tab đang mở đi qua một cổng gộp (throttle-a):
+sự kiện `request_logged` và lượt poll dự phòng chỉ đánh dấu cần tải lại;
+lần tải thật diễn ra tối đa một lần mỗi 2 giây và không chồng lên lần tải
+chưa xong — xong mà còn dấu cần tải thì tải tiếp một lần. Dấu cần tải gồm
+cả dirty tích lũy trong khi đang tải kể cả khi dirty đặt ở đường không qua
+`note_auto_event` (throttle-b hợp nhất dirty vào dấu cần tải khi tải xong
+không lỗi, vẫn qua cổng 2 giây); tải lỗi giữ dirty và không tự tải bù khi
+thiếu sự kiện mới. Facets đi kèm
+đúng lần tải đã gộp. Health không gọi theo mỗi lần tải tự động (chỉ tải
+tay và lần tải đầu khi khởi động). Thao tác tay (Tải lại, đổi lọc/trang,
+đổi tab, phím tắt) vẫn tải ngay, không bị cổng 2 giây chặn; thế hệ tải
+mới nhất vẫn thắng. Tổng số lần tải bảng đồng thời toàn ứng dụng tối đa
+2; quá trần thì xếp hàng gộp theo tab, lần mới nhất thắng.
+
 `should_fallback_poll` và vòng cập nhật trong `src/app.rs` chỉ cho phép
 tải dự phòng khi LIVE bật, không tạm dừng, trạng thái khác `Connected`,
-đang ở trang 1, panel chi tiết đóng, ô tìm kiếm trống và không đang tải.
-Hai lần poll cách nhau ít nhất 10 giây. Tạm dừng chặn việc tự làm mới
+đang ở trang 1, panel chi tiết đóng và ô tìm kiếm trống. Hai lần poll
+cách nhau ít nhất 10 giây; lượt poll đủ điều kiện được đánh dấu cần tải
+và đi qua cùng cổng gộp tự động ở trên thay vì tải chồng khi đang tải dở. Tạm dừng chặn việc tự làm mới
 bảng. Toast SSE vẫn có thể xuất hiện nếu LIVE và thông báo còn bật.
+
+Reconnect đối chiếu một lần: khi SSE đã từng sống, rớt xuống
+Reconnecting/Lost rồi nối lại thành công (byte hoạt động, sự kiện đầu
+hoặc trạng thái Connected), app đối chiếu API đúng một lần cho tab
+đang mở qua cùng cổng gộp 2 giây (chỉ khi LIVE bật, không tạm dừng, ở
+trang 1 và ô tìm trống). Không đối chiếu định kỳ; nối đầu tiên lúc
+khởi động và các byte tiếp theo khi đang sống không sinh đối chiếu.
+Poll dự phòng 10 giây khi đang mất kết nối giữ nguyên như trên.
+Đo tách nguồn trên GUI thật với stub ghi log từng GET (sseins-b): burst bundle đầy đủ khớp lọc trong cửa sổ sạch (đã xong tải đầu, đang nối, không reconnect, không poll) cho 0 GET `/api/logs` phát sinh; các GET còn lại quanh reconnect tách được thành đúng một tải poll dự phòng lúc rớt stream cộng đúng một lần tải đối chiếu sau khi nối lại — ngoài cửa sổ burst sạch, không phải tải theo sự kiện.
 
 ## 4. Giao diện chính
 
@@ -156,6 +214,12 @@ bảng. Toast SSE vẫn có thể xuất hiện nếu LIVE và thông báo còn 
   - Khi LIVE đang chạy, `request_logged` đánh dấu tab nền có dữ liệu
     cũ (`dirty`) nếu kết quả và tập Client có thể khớp. Thiếu thông tin
     thì ưu tiên làm mới; máy chủ vẫn áp dụng đầy đủ bộ lọc khi tải.
+    Ngoại lệ chèn dòng (sseins): payload đủ vẽ dòng, tab nền đã tải
+    trang 1 và sự kiện chắc chắn khớp bộ lọc thì dòng được chèn thẳng
+    vào đầu trang đó (cắt đuôi theo số dòng/trang, tổng +1) và không
+    đặt `dirty` thêm cho sự kiện đã chèn; số lỗi chưa xem vẫn đếm như
+    cũ. Tab chưa tải trang 1, không khớp hoặc payload thiếu giữ nguyên
+    luật dirty/badge và tải nền bên dưới.
   - Mỗi sự kiện xét tải các tab nền `dirty` chưa bận, tối đa một lần
     mỗi 10 giây cho từng tab. Tải nền không đổi tab đang xem, không xoá
     số đỏ. Sự kiện đến trong lúc tải vẫn đánh dấu dữ liệu cũ.

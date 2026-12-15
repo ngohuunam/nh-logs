@@ -367,6 +367,25 @@ mod tests {
     }
 
     #[test]
+    fn parse_request_logged_bundle_block() {
+        let mut p = SseParser::new();
+        p.feed_line("event: request_logged");
+        p.feed_line("data: {\"schema_version\":1,\"published_at\":\"2026-12-15T15:00:00Z\",\"request_id\":\"r9\",\"outcome_category\":\"success\",\"request\":{\"request_id\":\"r9\",\"session_id\":\"s9\",\"turn_id\":\"t9\",\"timestamp\":1735689600.0,\"client_id\":\"claude-code\",\"outcome_category\":\"success\",\"status_code\":200,\"input_tokens\":48200,\"output_tokens\":1200,\"cached_tokens\":36200,\"total_tokens\":49400,\"cache_pct\":75.0,\"path_summary\":\"A-1 -> B-1\",\"leg_id\":\"A-1\"},\"prompt\":{\"session_id\":\"s9\",\"turn_id\":\"t9\",\"started_at\":1735689600.0,\"client_id\":\"claude-code\",\"request_count\":3,\"turn_status\":\"ok\",\"input_tokens\":90000,\"output_tokens\":3000,\"cached_tokens\":50000}}");
+        let block = p.feed_line("").unwrap();
+        match decode_event(&block) {
+            Some(SseEvent::RequestLogged(it)) => {
+                assert!(it.has_bundle());
+                let row = it.to_row().expect("bundle request dung duoc dong");
+                assert_eq!(row.input_tokens, 48200);
+                assert_eq!(row.cache_pct, Some(75.0));
+                let trow = it.to_turn_row().expect("bundle prompt dung duoc luot");
+                assert_eq!(trow.request_count, 3);
+            }
+            other => panic!("sai event: {other:?}"),
+        }
+    }
+
+    #[test]
     fn parse_connected_and_multiline_data() {
         let mut p = SseParser::new();
         p.feed_line("event: connected");

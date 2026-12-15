@@ -20,6 +20,7 @@ Chạy:  python3 scripts/stub_server.py [port]   (mặc định 18000)
 """
 import json
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -72,7 +73,7 @@ ITEMS = [
         outcome_category="final_error",
         status_code=502,
         final_error_class="5xx",
-        final_error_message="Upstream B-1 trả 502 Bad Gateway sau 3 lần thử",
+        final_error_message="上游服务暂时不可用，请稍后重试 (request id: abc123)",
         latency_ms=30123,
         cost_vnd=0.0,
         drift_count=1,
@@ -136,6 +137,21 @@ ITEMS = [
 ]
 
 BY_ID = {i["request_id"]: i for i in ITEMS}
+
+# v0.1.14 (test scroll): STUB_ITEMS=N để nhân bản dòng (mặc định giữ 5
+# dòng gốc cho self-test). Dòng nhân có request_id/timestamp riêng.
+import os as _os
+_n = int(_os.environ.get("STUB_ITEMS", "0"))
+if _n > len(ITEMS):
+    _base = list(ITEMS)
+    for _k in range(_n - len(ITEMS)):
+        _r = dict(_base[_k % len(_base)])
+        _r["request_id"] = f"req-stub-dup-{_k}"
+        _r["id"] = 9000 + _k
+        _r["timestamp"] = NOW - 3600 - _k * 137
+        ITEMS.append(_r)
+    BY_ID.update({i["request_id"]: i for i in ITEMS})
+
 
 ALL_TAGS = {"can-xem", "da-xu-ly", "stub-live"}
 
@@ -327,13 +343,91 @@ def turn_children(t):
 # Trạng thái stub: ticket SSE đã cấp (dùng 1 lần) + công tắc hỏng SSE.
 TICKETS = set()
 TICKET_SEQ = [0]
-CONTROL = {"sse_fail": False}
+CONTROL = {"sse_fail": False, "inject_error": False}
+
+# --- sseins measure (sửa local có ghi rõ trong M1-REPORT §43): đếm GET
+# /api/logs để đo bão sự kiện SSE; burst phát `request_logged` payload
+# ĐẦY ĐỦ theo lệnh điều khiển. Mặc định (không bật) hành vi cũ nguyên vẹn.
+GET_LOG_COUNTS = {"requests": 0, "turns": 0, "facets": 0, "logs_total": 0, "since_seq": 0}
+GET_SEQ = [0]
+BURST = {"armed": False, "count": 0, "sent": 0, "next_id": 0}
+# --- sseins-b measure: log tung GET /api/logs (tuyet doi + tuong doi) va
+# vong doi SSE (open/burst/close) de tach nguon; che do hold (opt-in, mac
+# dinh tat) giu stream mo + keepalive 2s va nhan burst giua stream qua
+# /__control {"sseins_burst_midstream": true}; {"sseins_hold_close": true}
+# dong stream hold hien tai (app reconnect -> do reconcile mot lan).
+GET_LOCK = threading.Lock()
+GET_ENTRIES = []
+T0 = time.time()
+SSE_SEQ = [0]
+HOLD_QUEUE = []
+HOLD_CLOSE = {"pending": False}
+
+
+def _entry(kind, **kw):
+    e = dict(kind=kind, t=round(time.time() - T0, 3), abs=round(time.time(), 3))
+    e.update(kw)
+    with GET_LOCK:
+        GET_ENTRIES.append(e)
+        if len(GET_ENTRIES) > 5000:
+            del GET_ENTRIES[:1000]
+
+
+def _count_get(bucket, path=""):
+    with GET_LOCK:
+        GET_SEQ[0] += 1
+        GET_LOG_COUNTS[bucket] += 1
+        GET_LOG_COUNTS["logs_total"] += 1
+        seq = GET_SEQ[0]
+    _entry("get", seq=seq, bucket=bucket, path=path)
+
+
+def full_sse_payload(idx):
+    """Payload request_logged bundle v0.8.25 (dinh chinh coordinator):
+    truong phang + schema_version/published_at + request (dong Requests
+    day du) + prompt (dong Luot) + session."""
+    req = row(
+        request_id=f"req-sseins-burst-{idx}", timestamp=NOW + idx,
+        session_id="sess-burst", turn_id="turn-burst",
+        path_summary="A-1 -> B-1", tags=[dict(tag="stub-live")],
+        limit_usage=[dict(level="provider", target_id="prov-a",
+                          target_label="Prov A", allow=104, max=105,
+                          scope="session", used=63, exceeded=False)],
+    )
+    req["id"] = 7000 + idx
+    req["trace_id"] = f"trace-burst-{idx}"
+    prm = turn(
+        session_id="sess-burst", turn_id="turn-burst",
+        started_at=NOW + idx, request_count=1,
+        tags=[dict(tag="stub-live")],
+    )
+    sess = dict(session_id="sess-burst", client_id="claude-code",
+                client_label="Claude Code")
+    return dict(
+        id=7000 + idx, request_id=f"req-sseins-burst-{idx}",
+        trace_id=f"trace-burst-{idx}", session_id="sess-burst",
+        turn_id="turn-burst", client_id="claude-code",
+        provider_id="prov-a", leg_id="A-1",
+        model_id="claude-sonnet-4-5", request_type="TEXT_TOOL",
+        src_proto="anthropic", protocol="openai",
+        outcome_category="success", status_code=200,
+        final_error_class=None, cost_vnd=12500.0, latency_ms=1234.0,
+        warning_count=0, drift_count=0, config_version=7,
+        schema_version=1, published_at="2026-12-15T15:00:00Z",
+        request=req, prompt=prm, session=sess,
+    )
 
 
 def filter_items(qs):
     """Lọc ITEMS theo query — dùng chung cho /api/logs/requests và /facets.
     Mô hình gần đúng các param daemon v0.7.13 (has_failover ≈ recovered)."""
     items = list(ITEMS)
+    if CONTROL["inject_error"]:
+        items.insert(0, row(request_id="req-injected-1", timestamp=NOW + 600,
+                            outcome_category="final_error", status_code=502,
+                            final_error_class="5xx",
+                            final_error_message="Injected live error (stub control)",
+                            path_summary="A-1 -> B-1"))
     outcome = qs.get("outcome", [""])[0]
     if outcome:
         if outcome == "200":
@@ -422,6 +516,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(dict(status="ok", version="0.3.7", routing_version=42,
                                    catalog_revision=7, active_streams=3))
         if path == "/api/logs/requests":
+            _count_get("requests", self.path)
             items = filter_items(qs)
             page_size = int(qs.get("page_size", ["50"])[0])
             page = int(qs.get("page", ["1"])[0])
@@ -431,6 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                                    summary=dict(cache_hit_pct=61.0, total_cost_vnd=412600.0),
                                    items=items[start:start + page_size]))
         if path == "/api/logs/facets":
+            _count_get("facets", self.path)
             items = filter_items(qs)
             outcomes = {}
             for i in items:
@@ -453,8 +549,30 @@ class Handler(BaseHTTPRequestHandler):
                 tags=[],
             ))
         if path == "/__control":
+            # sseins measure: ?reset=1 xoá bộ đếm; ?stats=1 trả số đếm hiện tại.
+            # sseins-b: ?mark=<label> ghi moc thoi gian vao GET_ENTRIES.
+            if qs.get("mark", [""])[0]:
+                _entry("mark", label=qs["mark"][0])
+                return self._json(dict(ok=True, marked=qs["mark"][0]))
+            if qs.get("reset", [""])[0] == "1":
+                GET_LOG_COUNTS.update(
+                    dict(requests=0, turns=0, facets=0, logs_total=0,
+                         since_seq=GET_SEQ[0]))
+                with GET_LOCK:
+                    GET_ENTRIES.clear()
+                _entry("mark", label="reset")
+                return self._json(dict(ok=True, **GET_LOG_COUNTS))
+            if qs.get("stats", [""])[0] == "1":
+                delta = GET_SEQ[0] - GET_LOG_COUNTS["since_seq"]
+                with GET_LOCK:
+                    entries = list(GET_ENTRIES)
+                return self._json(dict(ok=True, seq=GET_SEQ[0],
+                                       **GET_LOG_COUNTS,
+                                       logs_since_reset=delta,
+                                       entries=entries))
             return self._json(dict(ok=True, sse_fail=CONTROL["sse_fail"]))
         if path == "/api/logs/turns":
+            _count_get("turns", self.path)
             page_size = int(qs.get("page_size", ["50"])[0])
             page = int(qs.get("page", ["1"])[0])
             total = len(TURNS)
@@ -496,6 +614,10 @@ class Handler(BaseHTTPRequestHandler):
             parts = path.strip("/").split("/")
             rid = unquote(parts[3])
             item = BY_ID.get(rid)
+            if item is None and rid.startswith("req-turn-"):
+                # request con của lượt: tổng hợp chi tiết từ item mẫu
+                item = dict(ITEMS[1])
+                item["request_id"] = rid
             if item is None:
                 return self._json(dict(detail="Request not found (stub)"), 404)
             if len(parts) == 5 and parts[4] == "diagnostics":
@@ -517,6 +639,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- SSE ----------
     def _sse(self):
+        SSE_SEQ[0] += 1
+        myseq = SSE_SEQ[0]
+        _entry("sse_open", stream=myseq, hold=bool(CONTROL.get("hold")),
+               burst_armed=bool(BURST["armed"]))
         self.close_connection = True
         body_first = b'event: connected\ndata: {"ok": true}\n\n'
         payload = dict(request_id="req-live-final", outcome_category="final_error",
@@ -534,11 +660,63 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(body_first)
             self.wfile.flush()
+            if BURST["armed"]:
+                # sseins measure: giữ stream mở và bắn burst payload ĐẦY ĐỦ
+                # (giãn 10ms như bão sự kiện); giữ kết nối thêm ~12s để
+                # cửa sổ đo 10 giây chạy trọn trên cùng một stream.
+                total = BURST["count"]
+                sent = 0
+                start_id = BURST["next_id"]
+                for k in range(total):
+                    p = full_sse_payload(start_id + k)
+                    blk = ("event: request_logged\ndata: "
+                           + json.dumps(p) + "\n\n").encode("utf-8")
+                    self.wfile.write(blk)
+                    self.wfile.flush()
+                    sent += 1
+                    time.sleep(0.01)
+                BURST["sent"] = sent
+                BURST["next_id"] = start_id + total
+                BURST["armed"] = False
+                _entry("sse_burst_sent", stream=myseq, count=sent,
+                       start_id=start_id)
+                # Giu stream 22s: cua so do 10s nam tron trong 1 stream,
+                # khong dinh reconnect/reconcile vao so do.
+                time.sleep(22)
+                _entry("sse_close", stream=myseq, reason="burst_hold_end",
+                       sent=BURST["sent"])
+                return
+            if CONTROL.get("hold"):
+                # sseins-b hold: giu stream, keepalive 2s, xa burst giua
+                # stream tu HOLD_QUEUE; dong khi co lenh hold_close.
+                sent = 0
+                deadline = time.time() + 180
+                while time.time() < deadline:
+                    while HOLD_QUEUE:
+                        blk = HOLD_QUEUE.pop(0)
+                        self.wfile.write(blk)
+                        self.wfile.flush()
+                        sent += 1
+                        _entry("sse_burst_sent", stream=myseq, count=sent,
+                               midstream=True)
+                    if HOLD_CLOSE["pending"]:
+                        HOLD_CLOSE["pending"] = False
+                        _entry("sse_close", stream=myseq,
+                               reason="hold_close_control", sent=sent)
+                        return
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    time.sleep(2)
+                _entry("sse_close", stream=myseq, reason="hold_timeout",
+                       sent=sent)
+                return
             time.sleep(0.7)
             self.wfile.write(body_second)
             self.wfile.flush()
             time.sleep(0.7)
+            _entry("sse_close", stream=myseq, reason="default_end")
         except (BrokenPipeError, ConnectionResetError):
+            _entry("sse_close", stream=myseq, reason="broken_pipe")
             pass
 
     # ---------- POST ----------
@@ -554,7 +732,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(dict(detail="Body không hợp lệ (stub)"), 400)
             if "sse_fail" in body:
                 CONTROL["sse_fail"] = bool(body["sse_fail"])
-            return self._json(dict(ok=True, sse_fail=CONTROL["sse_fail"]))
+            if "inject_error" in body:
+                CONTROL["inject_error"] = bool(body["inject_error"])
+            if "sseins_burst" in body:
+                BURST["armed"] = True
+                BURST["count"] = int(body.get("sseins_burst_count", 100))
+                BURST["sent"] = 0
+                _entry("control", burst_armed=True, count=BURST["count"])
+            if "sseins_hold" in body:
+                CONTROL["hold"] = bool(body["sseins_hold"])
+                _entry("control", hold=CONTROL["hold"])
+            if "sseins_hold_close" in body:
+                HOLD_CLOSE["pending"] = True
+                _entry("control", hold_close=True)
+            if "sseins_burst_midstream" in body:
+                n = int(body.get("sseins_burst_count", 20))
+                start_id = BURST["next_id"]
+                for k in range(n):
+                    pp = full_sse_payload(start_id + k)
+                    HOLD_QUEUE.append(("event: request_logged\ndata: "
+                                       + json.dumps(pp) + "\n\n").encode("utf-8"))
+                BURST["next_id"] = start_id + n
+                BURST["sent"] = 0
+                _entry("control", midstream_burst=n, start_id=start_id)
+            return self._json(dict(ok=True, sse_fail=CONTROL["sse_fail"],
+                                   inject_error=CONTROL["inject_error"],
+                                   burst=dict(BURST)))
         if path == "/api/sse/ticket":
             length = int(self.headers.get("Content-Length") or 0)
             if length:

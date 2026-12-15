@@ -272,7 +272,11 @@ mod client_tests {
 
 #[cfg(test)]
 mod tab_live_tests {
-    use super::{Duration, Instant, LiveAction, RequestLoggedEvent, Tab};
+    use super::{
+        auto_load_decision, load_decision, Duration, GateDecision, Instant, LoadKind,
+        LiveAction, LogRequestItem, LogTurnItem, ReconnectSignal, ReconnectTracker,
+        RequestLoggedEvent, Tab, ViewMode, MAX_CONCURRENT_LOADS,
+    };
 
     fn event(outcome: &str, client: &str) -> RequestLoggedEvent {
         RequestLoggedEvent {
@@ -392,6 +396,518 @@ mod tab_live_tests {
         tab.finish_load(true);
         assert!(tab.dirty);
     }
+
+    #[test]
+    fn auto_burst_100_events_in_one_second_starts_one_load() {
+        let mut tab = Tab::blank(1);
+        let t0 = Instant::now();
+        let mut starts = 0;
+        for i in 0..100 {
+            tab.note_auto_event();
+            let now = t0 + Duration::from_millis(i * 10);
+            if tab.take_auto_load(now) {
+                starts += 1;
+                tab.begin_load();
+                tab.finish_load(false);
+            }
+        }
+        assert_eq!(starts, 1);
+        assert!(tab.auto_pending);
+        assert!(!tab.take_auto_load(t0 + Duration::from_secs(1)));
+        assert!(tab.take_auto_load(t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn auto_load_never_overlaps_and_follows_up_after_interval() {
+        let mut tab = Tab::blank(1);
+        let t0 = Instant::now();
+        tab.note_auto_event();
+        assert!(tab.take_auto_load(t0));
+        tab.begin_load();
+        tab.note_auto_event();
+        // Đang tải dở: dù đã qua lâu hơn khoảng giãn cũng không chồng.
+        assert!(!tab.take_auto_load(t0 + Duration::from_secs(10)));
+        tab.finish_load(false);
+        assert!(tab.take_auto_load(t0 + Duration::from_secs(10)));
+        assert!(!tab.auto_pending);
+    }
+
+    #[test]
+    fn manual_load_is_immediate_and_health_only_follows_manual() {
+        let t0 = Instant::now();
+        // Trong khoảng giãn và đang tải dở, tự động phải chờ nhưng tay tải ngay.
+        assert_eq!(
+            load_decision(LoadKind::Auto, t0 + Duration::from_secs(1), true, true, Some(t0)),
+            GateDecision::Wait
+        );
+        assert_eq!(
+            load_decision(LoadKind::Manual, t0 + Duration::from_secs(1), true, true, Some(t0)),
+            GateDecision::LoadNow
+        );
+        assert!(LoadKind::Manual.include_health(false));
+        assert!(!LoadKind::Manual.include_health(true));
+        assert!(!LoadKind::Auto.include_health(false));
+        assert!(!LoadKind::Background.include_health(false));
+        assert_eq!(MAX_CONCURRENT_LOADS, 2);
+        assert_eq!(
+            auto_load_decision(t0 + Duration::from_secs(2), false, true, Some(t0)),
+            GateDecision::LoadNow
+        );
+        assert_eq!(
+            auto_load_decision(t0 + Duration::from_secs(1), false, true, Some(t0)),
+            GateDecision::Wait
+        );
+    }
+
+    #[test]
+    fn dirty_only_follow_up_is_not_lost_and_respects_2s_gate() {
+        // throttle-b: dirty đặt TRỰC TIẾP (không qua note_auto_event, như
+        // đường tab nền dirty -> kích hoạt tải / dirty cũ) trong lúc đang
+        // tải phải sinh tải bù qua cổng, không bị finish_lab_bỏ rơi.
+        let mut tab = Tab::blank(1);
+        let t0 = Instant::now();
+        tab.note_auto_event();
+        assert!(tab.take_auto_load(t0));
+        tab.begin_load();
+        tab.dirty = true; // dirty-only: cố ý KHÔNG note_auto_event
+        assert!(tab.finish_load(false), "dirty tích lũy trong lúc tải");
+        tab.merge_dirty_follow_up(true, false);
+        assert!(tab.auto_pending, "dirty-only phải hợp nhất thành auto_pending");
+        // Chưa qua 2 giây: cổng giữ, không chồng/không tải ngay.
+        assert!(!tab.take_auto_load(t0 + Duration::from_millis(500)));
+        assert!(tab.auto_pending);
+        // Qua khoảng giãn: tải bù được phép đúng một lần rồi hết dấu.
+        assert!(tab.take_auto_load(t0 + Duration::from_secs(2)));
+        assert!(!tab.auto_pending);
+        assert!(!tab.take_auto_load(t0 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn dirty_only_burst_stays_within_one_per_2s_and_manual_is_immediate() {
+        // Bão 100 sự kiện dirty-only tới trong lúc tải đầu: sau khi xong
+        // chỉ còn đúng một tải bù hợp lệ, và chỉ sau mốc 2 giây.
+        let mut tab = Tab::blank(1);
+        let t0 = Instant::now();
+        tab.note_auto_event();
+        assert!(tab.take_auto_load(t0));
+        tab.begin_load();
+        for _ in 0..100 {
+            tab.dirty = true;
+        }
+        let pending = tab.finish_load(false);
+        tab.merge_dirty_follow_up(pending, false);
+        let mut starts = 0;
+        for ms in [500u64, 1000, 1500, 1999] {
+            if tab.take_auto_load(t0 + Duration::from_millis(ms)) {
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 0, "không tải bù thứ hai trong cửa sổ 2 giây");
+        assert!(tab.take_auto_load(t0 + Duration::from_secs(2)));
+        tab.begin_load();
+        assert!(!tab.finish_load(false));
+        assert!(!tab.take_auto_load(t0 + Duration::from_secs(10)));
+        // Thao tác tay vẫn tải ngay kể cả trong khoảng giãn/đang tải dở.
+        assert_eq!(
+            load_decision(LoadKind::Manual, t0 + Duration::from_secs(1), true, true, Some(t0)),
+            GateDecision::LoadNow
+        );
+    }
+
+    #[test]
+    fn failed_load_keeps_dirty_without_follow_up_loop() {
+        // Đường lỗi cũ giữ nguyên: dirty của lần tải lỗi không tự hợp nhất
+        // thành tải bù (tránh vòng lặp tải hỏng khi thiếu SSE mới).
+        let mut tab = Tab::blank(1);
+        let t0 = Instant::now();
+        tab.note_auto_event();
+        assert!(tab.take_auto_load(t0));
+        tab.begin_load();
+        tab.dirty = true;
+        let pending = tab.finish_load(true);
+        tab.merge_dirty_follow_up(pending, true);
+        assert!(!tab.auto_pending);
+        assert!(tab.dirty, "lỗi giữ dirty cho các đường khác (nền/kích hoạt)");
+        assert!(!tab.take_auto_load(t0 + Duration::from_secs(10)));
+    }
+
+    // ---- sseins-a: chèn dòng từ payload SSE, không gọi API ----
+
+    fn full_event(id: &str) -> RequestLoggedEvent {
+        fn full_event_inner(id: &str) -> RequestLoggedEvent {
+            RequestLoggedEvent {
+                request_id: id.to_string(),
+                session_id: "sess-1".into(),
+                turn_id: "turn-1".into(),
+                client_id: "claude-code".into(),
+                client_label: "Claude Code".into(),
+                leg_id: "A-1".into(),
+                model_id: "claude-sonnet-4-5".into(),
+                request_type: "TEXT_TOOL".into(),
+                src_proto: Some("anthropic".into()),
+                protocol: Some("openai".into()),
+                timestamp: Some(1_735_689_600.0),
+                outcome_category: "success".into(),
+                status_code: 200,
+                path_summary: "A-1 -> B-1".into(),
+                input_tokens: Some(48_200),
+                output_tokens: Some(1_200),
+                cached_tokens: Some(36_200),
+                total_tokens: Some(49_400),
+                cost_vnd: Some(12_500.0),
+                latency_ms: Some(1_234.0),
+                warning_count: Some(0),
+                drift_count: Some(0),
+                ..Default::default()
+            }
+        }
+        full_event_inner(id)
+    }
+
+    fn seed_tab(tab: &mut Tab, page_size: usize) {
+        tab.loaded_once = true;
+        tab.page = 1;
+        tab.total = page_size as i64;
+        tab.items = (0..page_size)
+            .map(|i| LogRequestItem {
+                request_id: format!("old-{i}"),
+                timestamp: 1_735_689_000.0 - i as f64,
+                ..Default::default()
+            })
+            .collect();
+        tab.seen_page_ids = tab.items.iter().map(|r| r.request_id.clone()).collect();
+    }
+
+    #[test]
+    fn sseins_full_payload_inserts_at_head_truncates_and_bumps_total() {
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        let ev = full_event("req-new");
+        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Insert);
+        assert!(tab.try_insert_live(&ev, 3));
+        assert_eq!(tab.items.len(), 3, "cắt đuôi theo page_size");
+        assert_eq!(tab.items[0].request_id, "req-new");
+        assert_eq!(tab.items[0].input_tokens, 48_200);
+        assert_eq!(tab.items[0].path_summary, "A-1 -> B-1");
+        assert_eq!(tab.total, 4, "total +1");
+        assert!(tab.seen_page_ids.contains("req-new"));
+    }
+
+    #[test]
+    fn sseins_duplicate_request_id_never_inserts_twice() {
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        let ev = full_event("old-0"); // đã có trong trang
+        assert!(ev.is_full_row_payload());
+        assert!(!tab.try_insert_live(&ev, 3));
+        assert_eq!(tab.total, 3);
+        // Chèn một lần rồi bắn lại cùng sự kiện: lần hai là trùng.
+        let ev2 = full_event("req-new");
+        assert!(tab.try_insert_live(&ev2, 3));
+        assert!(!tab.try_insert_live(&ev2, 3));
+        assert_eq!(tab.total, 4);
+        assert_eq!(tab.items.iter().filter(|r| r.request_id == "req-new").count(), 1);
+    }
+
+    #[test]
+    fn sseins_missing_payload_fields_fall_back_to_throttle_reload() {
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        // Daemon cũ: không timestamp/tokens -> Reload qua cổng 2s, không chèn.
+        let old = event("success", "claude-code");
+        assert_eq!(tab.live_action(&old, true, true, false), LiveAction::Reload);
+        assert!(!tab.try_insert_live(&old, 3));
+        assert_eq!(tab.total, 3);
+        // Thiếu một trường vẽ dòng (timestamp) cũng fallback.
+        let mut no_ts = full_event("req-x");
+        no_ts.timestamp = None;
+        assert_eq!(tab.live_action(&no_ts, true, true, false), LiveAction::Reload);
+        assert!(!tab.try_insert_live(&no_ts, 3));
+        // Thiếu tokens cũng fallback.
+        let mut no_tok = full_event("req-y");
+        no_tok.input_tokens = None;
+        no_tok.output_tokens = None;
+        no_tok.cached_tokens = None;
+        no_tok.total_tokens = None;
+        assert_eq!(tab.live_action(&no_tok, true, true, false), LiveAction::Reload);
+    }
+
+    #[test]
+    fn sseins_filter_matching_gates_insert_but_keeps_pill_rules() {
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        // outcome không khớp tab lọc -> không chèn (Reload qua throttle);
+        // pill rules cũ không đổi qua đường Insert.
+        tab.outcome = "final_error".into();
+        let ev = full_event("req-new"); // success
+        assert!(!tab.matches_filter_for_insert(&ev, &ev.to_row().unwrap()));
+        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Reload);
+        // client ngoài tập đã chọn -> không chèn.
+        tab.outcome.clear();
+        tab.client_ids = vec!["other".into()];
+        assert!(!tab.try_insert_live(&ev, 3));
+        tab.client_ids.clear();
+        // leg không khớp cả leg_id lẫn path -> không chèn.
+        tab.leg_id = "Z-9".into();
+        assert!(!tab.try_insert_live(&ev, 3));
+        // leg khớp qua path_summary (B-1) -> chèn được.
+        tab.leg_id = "B-1".into();
+        assert!(tab.try_insert_live(&ev, 3));
+        // q có chữ -> không suy được từ payload -> không chèn; pill như cũ.
+        let mut tab2 = Tab::blank(1);
+        seed_tab(&mut tab2, 3);
+        tab2.q = "xyz".into();
+        let ev2 = full_event("req-q");
+        assert_eq!(tab2.live_action(&ev2, true, true, false), LiveAction::Pill);
+        assert!(!tab2.try_insert_live(&ev2, 3));
+        // trang > 1 -> pill như cũ, không chèn.
+        let mut tab3 = Tab::blank(1);
+        seed_tab(&mut tab3, 3);
+        tab3.page = 2;
+        assert_eq!(tab3.live_action(&ev2, true, true, false), LiveAction::Pill);
+        // LIVE tắt / tạm dừng -> Ignore/Pill như cũ, không chèn.
+        let mut tab4 = Tab::blank(1);
+        seed_tab(&mut tab4, 3);
+        assert_eq!(tab4.live_action(&ev2, true, false, false), LiveAction::Ignore);
+        assert_eq!(tab4.live_action(&ev2, true, true, true), LiveAction::Pill);
+    }
+
+    #[test]
+    fn sseins_background_tab_inserts_only_after_page1_loaded_and_counts_badge() {
+        let ev = full_event("req-bg");
+        let mut err = ev.clone();
+        err.outcome_category = "final_error".into();
+        err.status_code = 502;
+        err.final_error_class = Some("5xx".into());
+        // Chưa load trang 1 -> không chèn, semantics cũ (dirty + badge).
+        let mut fresh = Tab::blank(2);
+        assert!(!fresh.try_insert_live_background(&err, 50));
+        fresh.record_background(&err, true, false);
+        assert!(fresh.dirty);
+        assert_eq!(fresh.unseen_errors, 1);
+        // Đã load trang 1 + khớp -> chèn, badge vẫn đếm, dirty không tự đặt.
+        let mut loaded = Tab::blank(2);
+        seed_tab(&mut loaded, 3);
+        assert!(loaded.try_insert_live_background(&err, 3));
+        assert_eq!(loaded.items[0].request_id, "req-bg");
+        assert_eq!(loaded.total, 4);
+        loaded.count_unseen_error(&err); // đúng đường handle_sse đi khi đã chèn
+        assert_eq!(loaded.unseen_errors, 1);
+        assert!(!loaded.dirty, "đã chèn tươi thì không đánh dirty thêm");
+        // Không khớp (client ngoài tập) -> không chèn, về đường cũ.
+        let mut filtered = Tab::blank(2);
+        seed_tab(&mut filtered, 3);
+        filtered.client_ids = vec!["other".into()];
+        assert!(!filtered.try_insert_live_background(&err, 3));
+    }
+
+    #[test]
+    fn sseins_insert_preserves_selected_id_both_modes() {
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        tab.selected = Some(1);
+        tab.selected_id = Some("old-1".into());
+        let ev = full_event("req-new");
+        assert!(tab.try_insert_live(&ev, 3));
+        // try_insert_live không đụng selection: StickyRow tự theo id ở
+        // vòng vẽ (resolve_selection), FixedPos giữ nguyên số vị trí.
+        assert_eq!(tab.selected, Some(1));
+        assert_eq!(tab.selected_id.as_deref(), Some("old-1"));
+        assert_eq!(tab.items[2].request_id, "old-1", "hàng chọn dời xuống 1 ô cùng trang");
+    }
+
+    #[test]
+    fn sseins_reconnect_tracker_fires_once_per_loss() {
+        let mut t = ReconnectTracker::new();
+        // Nối đầu: không đối chiếu.
+        assert_eq!(t.note_live(), ReconnectSignal::None);
+        // Byte/event tiếp theo khi đang Live: không lặp.
+        assert_eq!(t.note_live(), ReconnectSignal::None);
+        // Mất kết nối rồi nối lại: đúng một lần.
+        t.note_down();
+        assert_eq!(t.note_live(), ReconnectSignal::ReconnectedAfterLoss);
+        assert_eq!(t.note_live(), ReconnectSignal::None);
+        // Mất lần nữa (nhiều State Lost/Reconnecting liên tiếp chỉ tính
+        // một đợt): Down -> Down không tạo tín hiệu thừa.
+        t.note_down();
+        t.note_down();
+        assert_eq!(t.note_live(), ReconnectSignal::ReconnectedAfterLoss);
+        // Mất kết nối TRƯỚC lần sống đầu không sinh đối chiếu.
+        let mut t2 = ReconnectTracker::new();
+        t2.note_down();
+        assert_eq!(t2.note_live(), ReconnectSignal::None);
+    }
+
+    #[test]
+    fn sseinsb_clean_burst_after_load_inserts_without_followup_load() {
+        // sseins-b (do tach nguon tren GUI that): sau khi tai dau xong va
+        // dang o trang 1 khong loc, burst bundle du truong chi chen tai
+        // cho - khong dat dirty/auto_pending nen khong sinh tai bu
+        // (requests+facets) nao. Coi chung voi day dirty duoc khoa o
+        // burst_keeps_current_load_and_requests_one_follow_up.
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 5);
+        tab.loaded_once = true;
+        assert!(!tab.loading);
+        for i in 0..20 {
+            let ev = full_event(&format!("req-sseinsb-clean-{i}"));
+            assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Insert);
+            assert!(tab.try_insert_live(&ev, 50));
+        }
+        assert_eq!(tab.items.len(), 25);
+        assert_eq!(tab.total, 25);
+        assert!(!tab.dirty, "burst sach khong duoc dat dirty");
+        assert!(!tab.auto_pending, "burst sach khong duoc danh dau tai tu dong");
+        assert!(!tab.take_auto_load(Instant::now() + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn sseins_error_class_cache_and_triage_gates() {
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        let ev = full_event("req-new");
+        // Lớp lỗi: tab lọc 5xx, payload success không có lớp lỗi -> chặn.
+        tab.error_class = "5xx".into();
+        assert!(!tab.try_insert_live(&ev, 3));
+        tab.error_class.clear();
+        // Cache hit: payload có cached > 0 -> qua; miss thì chặn.
+        tab.cache_status = "miss".into();
+        assert!(!tab.try_insert_live(&ev, 3));
+        tab.cache_status = "hit".into();
+        assert!(tab.try_insert_live(&ev, 3));
+        // Triage has_turn_limit: payload không có trường này -> chặn.
+        let mut tab2 = Tab::blank(1);
+        seed_tab(&mut tab2, 3);
+        tab2.triage[3] = true;
+        assert!(!tab2.try_insert_live(&full_event("req-z"), 3));
+        // Tag filter: payload không có tag khớp -> chặn.
+        let mut tab3 = Tab::blank(1);
+        seed_tab(&mut tab3, 3);
+        tab3.tag_filter = "can-xem".into();
+        assert!(!tab3.try_insert_live(&full_event("req-z"), 3));
+    }
+
+    fn bundle_request_row(id: &str) -> LogRequestItem {
+        LogRequestItem {
+            request_id: id.to_string(),
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            timestamp: 1_735_689_600.0,
+            client_id: "claude-code".into(),
+            client_label: "Claude Code".into(),
+            request_type: "TEXT_TOOL".into(),
+            model_id: "claude-sonnet-4-5".into(),
+            src_proto: Some("anthropic".into()),
+            protocol: Some("openai".into()),
+            leg_id: "A-1".into(),
+            path_summary: "A-1 -> B-1".into(),
+            outcome_category: "success".into(),
+            status_code: 200,
+            latency_ms: 1234.0,
+            input_tokens: 48_200,
+            cached_tokens: 36_200,
+            output_tokens: 1_200,
+            total_tokens: 49_400,
+            cost_vnd: 12_500.0,
+            cache_pct: Some(75.0),
+            cache_write_tokens: 10,
+            reasoning_tokens: 5,
+            ..Default::default()
+        }
+    }
+
+    fn bundle_prompt_row() -> LogTurnItem {
+        LogTurnItem {
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            started_at: 1_735_689_600.0,
+            client_id: "claude-code".into(),
+            client_label: "Claude Code".into(),
+            request_count: 3,
+            request_types: vec!["TEXT_TOOL".into()],
+            src_proto: Some("anthropic".into()),
+            protocol: Some("openai".into()),
+            input_tokens: 90_000,
+            cached_tokens: 50_000,
+            output_tokens: 3_000,
+            total_tokens: Some(93_000),
+            latency_ms: Some(5_200.0),
+            cost_vnd: 8_400.0,
+            cache_pct: Some(55.0),
+            turn_status: "ok".into(),
+            warning_count: Some(0),
+            drift_count: Some(0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sseins_bundle_request_inserts_into_requests_tab() {
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        let mut ev = full_event("req-bundle");
+        ev.input_tokens = Some(1); // phang lech: bundle phai thang
+        ev.request = Some(bundle_request_row("req-bundle"));
+        ev.prompt = Some(bundle_prompt_row());
+        assert!(ev.has_bundle());
+        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Insert);
+        assert!(tab.try_insert_live(&ev, 3));
+        assert_eq!(tab.items[0].input_tokens, 48_200, "tokens lay tu bundle request");
+        assert_eq!(tab.items[0].cache_pct, Some(75.0));
+        assert_eq!(tab.items[0].path_summary, "A-1 -> B-1");
+        assert_eq!(tab.total, 4);
+        assert!(!tab.try_insert_live(&ev, 3), "chong trung theo request_id");
+    }
+
+    #[test]
+    fn sseins_bundle_prompt_inserts_into_turns_tab() {
+        let mut tab = Tab::blank(1);
+        tab.mode = ViewMode::Turns;
+        tab.loaded_once = true;
+        tab.turns = vec![LogTurnItem {
+            session_id: "sess-old".into(),
+            turn_id: "turn-old".into(),
+            ..Default::default()
+        }];
+        tab.turns_total = 1;
+        let ev = RequestLoggedEvent {
+            request_id: "req-prompt".into(),
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            client_id: "claude-code".into(),
+            outcome_category: "success".into(),
+            status_code: 200,
+            prompt: Some(bundle_prompt_row()),
+            ..Default::default()
+        };
+        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Insert);
+        assert!(tab.try_insert_live_turn(&ev, 50));
+        assert_eq!(tab.turns[0].session_id, "sess-1");
+        assert_eq!(tab.turns[0].request_count, 3);
+        assert_eq!(tab.turns_total, 2);
+        assert!(!tab.try_insert_live_turn(&ev, 50), "chong trung theo (session, turn)");
+        let mut req_tab = Tab::blank(1);
+        seed_tab(&mut req_tab, 3);
+        assert!(ev.to_row().is_none());
+        assert!(!req_tab.try_insert_live(&ev, 3));
+    }
+
+    #[test]
+    fn sseins_bundle_turns_filter_mismatch_and_prompt_only_fallback() {
+        let mut tab = Tab::blank(1);
+        tab.mode = ViewMode::Turns;
+        tab.loaded_once = true;
+        tab.outcome = "final_error".into();
+        let ev = RequestLoggedEvent {
+            prompt: Some(bundle_prompt_row()),
+            ..Default::default()
+        };
+        assert!(!tab.try_insert_live_turn(&ev, 50));
+        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Reload);
+        let mut req_tab = Tab::blank(1);
+        seed_tab(&mut req_tab, 3);
+        assert_eq!(req_tab.live_action(&ev, true, true, false), LiveAction::Reload);
+    }
 }
 
 struct TurnChildren {
@@ -468,6 +984,13 @@ pub struct Tab {
     loaded_once: bool,
     dirty: bool,
     last_background: Option<Instant>,
+    /// throttle-a: đã có sự kiện/poll cần tải lại tự động nhưng cổng
+    /// 2 giây chưa cho tải (đang tải dở hoặc chưa đủ khoảng giãn).
+    /// Tách riêng khỏi `dirty` để không đổi luật pill/dirty hiện hành.
+    auto_pending: bool,
+    /// Mốc bắt đầu lần tải bảng gần nhất của tab (mọi loại tải) —
+    /// neo khoảng giãn cho tải tự động kế tiếp.
+    last_load_started: Option<Instant>,
     load_generation: u64,
     refreshing_dirty: bool,
     // chi tiết
@@ -501,15 +1024,156 @@ enum LiveAction {
     Pill,
     Reload,
     MarkDirty,
+    /// sseins-a: payload đủ vẽ dòng và khớp tab đang mở ở trang 1 —
+    /// chèn dòng tại chỗ, KHÔNG gọi API (đường throttle là fallback
+    /// cho payload thiếu trường).
+    Insert,
+}
+
+/// throttle-a: khoảng giãn tối thiểu giữa hai lần tải lại TỰ ĐỘNG của cùng
+/// một tab. Sự kiện SSE chỉ đánh dấu cần tải; tải thật tối đa 1 lần/2 giây
+/// và không chồng lên lần tải chưa xong.
+const AUTO_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Trần tải bảng đồng thời toàn app (health không tính; facets đi kèm tải
+/// bảng). Chọn 2: một tải tab đang xem + một tải nền/tải tay kế tiếp; quá
+/// trần thì xếp hàng gộp theo tab, lần mới nhất thắng khi tới lượt.
+const MAX_CONCURRENT_LOADS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadKind {
+    Manual,
+    Auto,
+    Background,
+}
+
+impl LoadKind {
+    /// Health chỉ đi kèm thao tác tay trên tab đang mở (kể cả lần tải đầu
+    /// lúc khởi động qua start_load cũ) — tải tự động/poll/tải nền không
+    /// gọi health theo mỗi lần tải.
+    fn include_health(self, background: bool) -> bool {
+        self == Self::Manual && !background
+    }
+
+    fn queue_priority(self) -> u8 {
+        match self {
+            Self::Manual => 3,
+            Self::Auto => 2,
+            Self::Background => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateDecision {
+    LoadNow,
+    Wait,
+}
+
+/// Quyết định tải tự động thuần (test được không cần UI/thread):
+/// đang tải dở hoặc chưa qua khoảng giãn từ lần tải trước (bất kỳ loại
+/// tải nào của tab) thì chờ; hết khoảng giãn và còn dấu cần tải thì tải.
+fn auto_load_decision(
+    now: Instant,
+    loading: bool,
+    pending: bool,
+    last_started: Option<Instant>,
+) -> GateDecision {
+    if loading || !pending {
+        return GateDecision::Wait;
+    }
+    match last_started {
+        None => GateDecision::LoadNow,
+        Some(t) if now.duration_since(t) >= AUTO_RELOAD_INTERVAL => GateDecision::LoadNow,
+        Some(_) => GateDecision::Wait,
+    }
+}
+
+/// Cổng theo loại tải: thao tác tay tải ngay không bị throttle tự động
+/// chặn; tự động qua cổng 2 giây; tải nền đã qua cổng 10 giây riêng
+/// (background_due) trước khi tới cổng này.
+fn load_decision(
+    kind: LoadKind,
+    now: Instant,
+    loading: bool,
+    pending: bool,
+    last_started: Option<Instant>,
+) -> GateDecision {
+    match kind {
+        LoadKind::Manual => GateDecision::LoadNow,
+        _ => auto_load_decision(now, loading, pending, last_started),
+    }
+}
+
+/// Mốc SSE lần cuối được coi là sống (byte cuối hoặc event) — dùng để
+/// phát hiện một lần MẤT kết nối rồi nối lại (sseins-a: đối chiếu API
+/// đúng một lần cho tab đang mở sau reconnect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseReconnectWatch {
+    /// Chưa từng sống (vừa khởi động) — nối đầu không phải reconnect.
+    NeverConnected,
+    /// Đang sống (đã thấy Connected/Activity/Event).
+    Live,
+    /// Đã từng sống nhưng đang mất (State Reconnecting/Lost sau Live).
+    WasLiveNowDown,
+}
+
+/// Luật thuần cho đối chiếu-một-lần sau reconnect (test được không UI):
+/// chỉ lần chuyển Down -> Live mới trả OneShot (đúng một lần cho đợt mất
+/// kết nối đó); nối đầu (NeverConnected -> Live) không đối chiếu; Live ->
+/// Live (byte/event tiếp theo) không lặp. Down tự đặt khi State
+/// Reconnecting/Lost tới SAU khi đã Live — mất kết nối trước lần sống đầu
+/// không tạo đối chiếu thừa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReconnectTracker {
+    watch: SseReconnectWatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectSignal {
+    /// Vừa nối lại sau khi đã từng sống và bị mất -> đối chiếu một lần.
+    ReconnectedAfterLoss,
+    /// Không có tín hiệu đối chiếu.
+    None,
+}
+
+impl ReconnectTracker {
+    fn new() -> Self {
+        Self { watch: SseReconnectWatch::NeverConnected }
+    }
+
+    /// Báo một mốc "sống" (State Connected / Activity / Event đầu).
+    fn note_live(&mut self) -> ReconnectSignal {
+        match self.watch {
+            SseReconnectWatch::WasLiveNowDown => {
+                self.watch = SseReconnectWatch::Live;
+                ReconnectSignal::ReconnectedAfterLoss
+            }
+            _ => {
+                self.watch = SseReconnectWatch::Live;
+                ReconnectSignal::None
+            }
+        }
+    }
+
+    /// Báo một mốc "mất" (State Reconnecting/Lost). Chỉ Live -> Down mới
+    /// ghi nhận (mất kết nối THẬT sau một thời gian sống).
+    fn note_down(&mut self) {
+        if self.watch == SseReconnectWatch::Live {
+            self.watch = SseReconnectWatch::WasLiveNowDown;
+        }
+    }
 }
 
 impl Tab {
     // Payload SSE có thể thiếu trường. Chỉ loại khi chắc chắn không khớp.
     fn may_match(&self, item: &RequestLoggedEvent) -> bool {
-        if !item.client_id.is_empty() && !self.matches_client(&item.client_id) {
+        let client_id = item.effective_client_id();
+        if !client_id.is_empty() && !self.matches_client(&client_id) {
             return false;
         }
-        let outcome = item.outcome_category.as_str();
+        let outcome_owned = item.effective_outcome();
+        let outcome = outcome_owned.as_str();
         if !matches!(outcome, "success" | "recovered" | "final_error" | "gate_blocked_all") {
             return true;
         }
@@ -525,6 +1189,330 @@ impl Tab {
         self.page == 1 && self.q.trim().is_empty()
     }
 
+    /// sseins-a: sự kiện có KHỚP bộ lọc của tab này để chèn một dòng thật
+    /// tại trang 1 không (đường KHÔNG gọi API) — phải chắc chắn khớp,
+    /// không chắc như `may_match` thì KHÔNG chèn (caller giữ đường cũ).
+    /// Xét: outcome (alias "200"/"gate_blocked_only" như may_match), tập
+    /// client, leg (khớp leg_id hoặc một đoạn path_summary), loại request,
+    /// giao thức (src_proto/protocol — tab không có bộ lọc giao thức
+    /// riêng nên mặc định qua), lớp lỗi, cache status, tag và cờ triage
+    /// suy được từ payload. Tab Lượt (Turns) không chèn dòng request.
+    /// `q` không suy được từ payload nên chỉ chèn khi ô tìm trống;
+    /// `since_preset` không xét (timestamp mới luôn trong cửa sổ nếu
+    /// preset không phải "Tất cả" với mốc tương lai — payload cũ hơn
+    /// mốc vẫn chèn được, lần tải tay kế tiếp sẽ khớp lại với server).
+    fn matches_filter_for_insert(&self, item: &RequestLoggedEvent, row: &LogRequestItem) -> bool {
+        if self.page != 1 {
+            return false;
+        }
+        if !self.q.trim().is_empty() {
+            return false;
+        }
+        // outcome (cùng luật alias với may_match, nhưng ở đây phải chắc chắn)
+        let outcome_owned = item.effective_outcome();
+        let outcome = outcome_owned.as_str();
+        match self.outcome.as_str() {
+            "" => {}
+            "200" => {
+                if !(outcome == "success" || item.status_code == 200 || row.status_code == 200) {
+                    return false;
+                }
+            }
+            "gate_blocked_only" => {
+                if outcome != "gate_blocked_all" {
+                    return false;
+                }
+            }
+            "recovered" | "final_error" => {
+                if outcome != self.outcome.as_str() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        // tập client
+        let client_id = item.effective_client_id();
+        if !self.matches_client(&client_id) {
+            return false;
+        }
+        // leg: khớp leg_id hoặc một đoạn (split "->"/"|") của path_summary
+        if !self.leg_id.trim().is_empty() {
+            let leg = self.leg_id.trim();
+            let seg_hit = |seg: &str| seg.trim().trim_matches(|c: char| c == ' ' || c == '(' || c == ')') == leg;
+            let item_path = if !item.path_summary.is_empty() { item.path_summary.as_str() } else { row.path_summary.as_str() };
+            let in_path = item_path.split(['-', '>'])
+                .collect::<Vec<_>>().join("-").split("->")
+                .flat_map(|s| s.split('|'))
+                .any(seg_hit);
+            // Fallback đơn giản hơn: path chứa leg như một token độc lập.
+            let token_hit = item_path
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '(' || c == ')' || c == '|')
+                .any(|t| t.trim_matches('-') == leg);
+            let item_leg = item.effective_leg_id();
+            if item_leg.trim() != leg && !in_path && !token_hit {
+                return false;
+            }
+        }
+        // loại request (bundle `request` la nguon chinh, phang du phong)
+        let req_type = if !row.request_type.is_empty() { row.request_type.as_str() } else { item.request_type.as_str() };
+        if !self.request_type.is_empty() && req_type != self.request_type.as_str() {
+            return false;
+        }
+        // lớp lỗi: final_error_class của payload (chấp cả attempt-less)
+        if !self.error_class.is_empty() {
+            let ec = row.final_error_class.as_deref().filter(|v| !v.trim().is_empty()).or_else(|| item.final_error_class.as_deref()).unwrap_or("").trim();
+            if ec.is_empty() || ec != self.error_class.as_str() {
+                return false;
+            }
+        }
+        // cache status suy từ cached_tokens có mặt trong payload
+        match self.cache_status.as_str() {
+            "hit" => {
+                if !(row.cached_tokens > 0 || item.cached_tokens.unwrap_or(0) > 0) {
+                    return false;
+                }
+            }
+            "miss" => {
+                if row.cached_tokens != 0 || item.cached_tokens.unwrap_or(0) != 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        // tag
+        if !self.tag_filter.trim().is_empty()
+            && !item.tags.iter().any(|t| t.tag == self.tag_filter.trim())
+            && !row.tags.iter().any(|t| t.tag == self.tag_filter.trim())
+        {
+            return false;
+        }
+        // cờ triage suy được từ payload/dòng dựng
+        let warn = item.warning_count.or(row.warning_count).unwrap_or(0);
+        let drift = item.drift_count.or(row.drift_count).unwrap_or(0);
+        if self.triage[0] && outcome != "recovered" {
+            return false; // has_failover ≈ recovered (như stub filter)
+        }
+        if self.triage[1] && drift <= 0 {
+            return false;
+        }
+        if self.triage[2] && warn <= 0 {
+            return false;
+        }
+        // has_turn_limit / has_rc11_recovery: payload không có trường này
+        // -> không chắc khớp, không chèn (fallback throttle xử lý).
+        if self.triage[3] || self.triage[4] {
+            return false;
+        }
+        if self.triage[5] {
+            // protocol_bridged: src_proto != protocol khi cả hai có
+            let bridged_src = item.src_proto.as_ref().or(row.src_proto.as_ref());
+            let bridged_dst = item.protocol.as_ref().or(row.protocol.as_ref());
+            let bridged = match (bridged_src, bridged_dst) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            if !bridged {
+                return false;
+            }
+        }
+        if self.triage[6] && (item.status_code == 499 || row.status_code == 499) {
+            return false; // exclude_disconnected
+        }
+        let _ = row;
+        true
+    }
+
+    /// sseins-a: chèn dòng dựng từ payload vào đầu `items` (trang 1),
+    /// cắt đuôi theo `page_size`, `total +1`. Chống trùng theo request_id
+    /// (đã có trong trang -> không chèn, trả false để caller đi đường cũ).
+    /// Không đụng `selected`/`selected_id`/`panel`: StickyRow tự theo id
+    /// ở vòng vẽ; FixedPos giữ nguyên số vị trí (hành vi hiện hành khi
+    /// server chèn dòng mới ở đầu trang) và panel đang mở không đổi id.
+    fn try_insert_live(&mut self, ev: &RequestLoggedEvent, page_size: i64) -> bool {
+        let Some(row) = ev.to_row() else {
+            return false;
+        };
+        if self.page != 1 || self.mode != ViewMode::Requests {
+            return false;
+        }
+        if self.items.iter().any(|r| r.request_id == row.request_id) {
+            return false;
+        }
+        if !self.matches_filter_for_insert(ev, &row) {
+            return false;
+        }
+        let cap = page_size.max(1) as usize;
+        self.items.insert(0, row);
+        self.items.truncate(cap);
+        self.total += 1;
+        // giữ seen_page_ids nhất quán cho diff-toast dự phòng
+        self.seen_page_ids.insert(ev.request_id.clone());
+        true
+    }
+
+    /// sseins-a (tab nền): cùng một lần chèn như tab đang mở nhưng CHỈ khi
+    /// tab đã load trang 1 (`loaded_once && page == 1`) — tab chưa nạp
+    /// trang 1 thì giữ nguyên semantics badge/dirty cũ. Trả true nếu đã
+    /// chèn: caller KHÔNG đặt dirty thêm cho sự kiện này (dòng đã tươi),
+    /// nhưng badge lỗi chưa xem vẫn đếm như cũ ở `record_background`.
+    fn try_insert_live_background(&mut self, ev: &RequestLoggedEvent, page_size: i64) -> bool {
+        if !self.loaded_once || self.page != 1 {
+            return false;
+        }
+        self.try_insert_live(ev, page_size)
+    }
+
+    /// sseins-a (tab Luot): su kien khop bo loc tab Luot de chen dong
+    /// turn tai trang 1 - phai chac chan (bundle `prompt` hoac phang du
+    /// truong). Truong khong suy duoc (leg, has_turn_limit/rc11) thi
+    /// KHONG chen (fallback throttle lo tiep).
+    fn matches_turn_filter_for_insert(&self, item: &RequestLoggedEvent, row: &LogTurnItem) -> bool {
+        if self.page != 1 || !self.q.trim().is_empty() {
+            return false;
+        }
+        let outcome = item.effective_outcome();
+        match self.outcome.as_str() {
+            "" => {}
+            "200" => {
+                if row.turn_status != "ok" && outcome != "success" {
+                    return false;
+                }
+            }
+            "recovered" => {
+                if outcome != "recovered" && row.recovered_count <= 0 {
+                    return false;
+                }
+            }
+            "final_error" => {
+                if row.turn_status != "error" && outcome != "final_error" {
+                    return false;
+                }
+            }
+            "gate_blocked_only" => {
+                if outcome != "gate_blocked_all" && row.gate_blocked_count.unwrap_or(0) <= 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        let client_id = item.effective_client_id();
+        if !self.matches_client(&client_id) {
+            return false;
+        }
+        if !self.leg_id.trim().is_empty() {
+            return false;
+        }
+        if !self.request_type.is_empty()
+            && !row.request_types.iter().any(|t| t == &self.request_type)
+        {
+            return false;
+        }
+        if !self.error_class.is_empty()
+            && !row.error_classes.iter().any(|c| c == &self.error_class)
+        {
+            return false;
+        }
+        match self.cache_status.as_str() {
+            "hit" => {
+                if row.cached_tokens <= 0 {
+                    return false;
+                }
+            }
+            "miss" => {
+                if row.cached_tokens != 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if !self.tag_filter.trim().is_empty()
+            && !row.tags.iter().any(|t| t.tag == self.tag_filter.trim())
+        {
+            return false;
+        }
+        if self.triage[0] && row.recovered_count <= 0 && outcome != "recovered" {
+            return false;
+        }
+        if self.triage[1] && row.drift_count.unwrap_or(0) <= 0 {
+            return false;
+        }
+        if self.triage[2] && row.warning_count.unwrap_or(0) <= 0 {
+            return false;
+        }
+        if self.triage[3] || self.triage[4] {
+            return false;
+        }
+        if self.triage[5] {
+            let bridged_src = item.src_proto.as_ref().or(row.src_proto.as_ref());
+            let bridged_dst = item.protocol.as_ref().or(row.protocol.as_ref());
+            let bridged = match (bridged_src, bridged_dst) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            if !bridged {
+                return false;
+            }
+        }
+        if self.triage[6]
+            && (row.disconnected_count.unwrap_or(0) > 0 || item.status_code == 499)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// sseins-a (tab Luot): chen dong turn dung tu payload vao dau
+    /// `turns`, cat duoi theo page_size, `turns_total +1`, chong trung
+    /// theo (session_id, turn_id). Khong dung selection/panel luot.
+    fn try_insert_live_turn(&mut self, ev: &RequestLoggedEvent, page_size: i64) -> bool {
+        if self.mode != ViewMode::Turns || self.page != 1 {
+            return false;
+        }
+        let Some(row) = ev.to_turn_row() else {
+            return false;
+        };
+        if self.turns.iter().any(|t| t.session_id == row.session_id && t.turn_id == row.turn_id) {
+            return false;
+        }
+        if !self.matches_turn_filter_for_insert(ev, &row) {
+            return false;
+        }
+        let cap = page_size.max(1) as usize;
+        self.turns.insert(0, row);
+        self.turns.truncate(cap);
+        self.turns_total += 1;
+        true
+    }
+
+    fn try_insert_live_turn_background(&mut self, ev: &RequestLoggedEvent, page_size: i64) -> bool {
+        if !self.loaded_once || self.page != 1 {
+            return false;
+        }
+        self.try_insert_live_turn(ev, page_size)
+    }
+
+    /// sseins-a: tab nay co chen duoc su kien tai cho (dung che do xem
+    /// cua tab) khong - du truong ve dong + khop chac chan + chua trung.
+    fn insertable_live(&self, item: &RequestLoggedEvent) -> bool {
+        match self.mode {
+            ViewMode::Requests => {
+                item.is_full_row_payload()
+                    && item.to_row().is_some_and(|row| {
+                        !self.items.iter().any(|r| r.request_id == row.request_id)
+                            && self.matches_filter_for_insert(item, &row)
+                    })
+            }
+            ViewMode::Turns => {
+                item.is_full_turn_payload()
+                    && item.to_turn_row().is_some_and(|row| {
+                        !self.turns.iter().any(|t| {
+                            t.session_id == row.session_id && t.turn_id == row.turn_id
+                        }) && self.matches_turn_filter_for_insert(item, &row)
+                    })
+            }
+        }
+    }
+
     fn live_action(
         &self, item: &RequestLoggedEvent, active: bool, live: bool, paused: bool,
     ) -> LiveAction {
@@ -534,7 +1522,15 @@ impl Tab {
             if paused || !self.can_reload_page() {
                 LiveAction::Pill
             } else if self.loading {
+                // Đang tải dở: kết quả sắp về không gồm sự kiện này —
+                // giữ đường tải bù qua cổng 2s (fallback), không chèn
+                // vào danh sách sắp bị thay thế.
                 LiveAction::MarkDirty
+            } else if self.insertable_live(item) {
+                // sseins-a: payload đủ + khớp chắc chắn -> chèn tại chỗ,
+                // không gọi API. Thiếu trường/không khớp/trùng -> Reload
+                // qua throttle 2s như cũ (fallback, không bão truy vấn).
+                LiveAction::Insert
             } else {
                 LiveAction::Reload
             }
@@ -545,22 +1541,72 @@ impl Tab {
         }
     }
 
-    fn record_background(&mut self, item: &RequestLoggedEvent, live: bool, paused: bool) {
-        if self.live_action(item, false, live, paused) == LiveAction::MarkDirty {
-            self.dirty = true;
-        }
-        // Badge chỉ đếm lỗi thực sự khớp, không xoá khi tải nền.
-        if item.outcome_category == "final_error"
+    /// Đếm badge lỗi chưa xem cho tab nền (tách từ record_background để
+    /// đường chèn sseins-a giữ nguyên semantics badge khi đã chèn dòng).
+    fn count_unseen_error(&mut self, item: &RequestLoggedEvent) {
+        let outcome = item.effective_outcome();
+        let client_id = item.effective_client_id();
+        if outcome == "final_error"
             && (self.outcome.is_empty() || self.outcome == "final_error")
-            && self.matches_client(&item.client_id)
+            && self.matches_client(&client_id)
         {
             self.unseen_errors += 1;
         }
     }
 
+    fn record_background(&mut self, item: &RequestLoggedEvent, live: bool, paused: bool) {
+        if self.live_action(item, false, live, paused) == LiveAction::MarkDirty {
+            self.dirty = true;
+        }
+        // Badge chỉ đếm lỗi thực sự khớp, không xoá khi tải nền.
+        self.count_unseen_error(item);
+    }
+
     fn background_due(&self, now: Instant) -> bool {
         self.dirty && !self.loading && self.last_background
             .is_none_or(|last| now.duration_since(last) >= BACKGROUND_INTERVAL)
+    }
+
+    fn auto_decision(&self, now: Instant) -> GateDecision {
+        auto_load_decision(now, self.loading, self.auto_pending, self.last_load_started)
+    }
+
+    fn note_auto_event(&mut self) {
+        self.auto_pending = true;
+    }
+
+    /// Lấy quyền bắt đầu một lần tải tự động ngay tại `now`: chỉ khi cổng
+    /// cho tải; lấy xong thì xoá dấu cần tải và neo mốc bắt đầu. Trả false
+    /// (giữ dấu) khi đang tải dở hoặc chưa hết khoảng giãn 2 giây.
+    fn take_auto_load(&mut self, now: Instant) -> bool {
+        if self.auto_decision(now) != GateDecision::LoadNow {
+            return false;
+        }
+        self.auto_pending = false;
+        self.last_load_started = Some(now);
+        true
+    }
+
+    /// Thời gian chờ còn lại tới khi cổng tự động có thể cho tải lại —
+    /// dùng để hẹn repaint đúng mốc thay vì polling bận.
+    fn auto_retry_delay(&self, now: Instant) -> Option<Duration> {
+        if !self.auto_pending {
+            return None;
+        }
+        if self.loading {
+            return Some(Duration::from_millis(100));
+        }
+        match self.last_load_started {
+            None => Some(Duration::from_millis(100)),
+            Some(t) => {
+                let elapsed = now.duration_since(t);
+                if elapsed >= AUTO_RELOAD_INTERVAL {
+                    Some(Duration::from_millis(100))
+                } else {
+                    Some(AUTO_RELOAD_INTERVAL - elapsed)
+                }
+            }
+        }
     }
 
     fn activate(&mut self, running: bool) -> bool {
@@ -584,6 +1630,19 @@ impl Tab {
         self.dirty |= failed && self.refreshing_dirty;
         self.refreshing_dirty = false;
         pending
+    }
+
+    /// throttle-b: hợp nhất yêu cầu tải bù khi xong một lần tải.
+    /// `pending` là dirty tích lũy TRONG lúc tải (do `finish_load` trả về,
+    /// tức dirty đặt ở cả đường không qua `note_auto_event` — ví dụ tab
+    /// nền dirty rồi được kích hoạt tải, hoặc dirty của lỗi). Chỉ hợp
+    /// nhất khi lần tải KHÔNG thất bại: đường lỗi cũ giữ dirty và không
+    /// tự tạo vòng lặp tải khi không có sự kiện mới. Tải bù vẫn phải qua
+    /// cổng 2 giây/không chồng ở `take_auto_load`, không tải ngay tại đây.
+    fn merge_dirty_follow_up(&mut self, pending: bool, failed: bool) {
+        if pending && !failed {
+            self.auto_pending = true;
+        }
     }
 
     fn blank(uid: u64) -> Self {
@@ -621,6 +1680,8 @@ impl Tab {
             loaded_once: false,
             dirty: false,
             last_background: None,
+            auto_pending: false,
+            last_load_started: None,
             load_generation: 0,
             refreshing_dirty: false,
             panel: None,
@@ -818,9 +1879,18 @@ pub struct NhLogsApp {
     sse_state: ConnState,
     sse_routing_version: Option<serde_json::Value>,
     last_event_at: Option<Instant>,
+    /// sseins-a: theo dõi Live -> Down -> Live để đối chiếu API đúng
+    /// một lần cho tab đang mở sau reconnect (không đối chiếu định kỳ).
+    reconnect_tracker: ReconnectTracker,
     sse_stop: Arc<AtomicBool>,
     // poll dự phòng khi SSE hỏng (v0.1.2): mốc poll gần nhất
     last_poll_at: Instant,
+    /// throttle-a: số lần tải bảng đang bay toàn app + hàng đợi gộp theo
+    /// tab khi đã chạm MAX_CONCURRENT_LOADS. Mỗi Msg::Logs/Msg::Turns về
+    /// là một lần tải hoàn tất (kể cả bị bỏ vì cũ/đóng tab) nên bộ đếm
+    /// được nhả ngay khi nhận kết quả, trước mọi đường `continue`.
+    in_flight_loads: usize,
+    queued_loads: Vec<(u64, LoadKind)>,
     // toast
     grouper: ToastGrouper,
     toasts: Vec<ToastCard>,
@@ -985,8 +2055,11 @@ impl NhLogsApp {
             sse_state: ConnState::Reconnecting,
             sse_routing_version: None,
             last_event_at: None,
+            reconnect_tracker: ReconnectTracker::new(),
             sse_stop: Arc::new(AtomicBool::new(false)),
             last_poll_at: Instant::now(),
+            in_flight_loads: 0,
+            queued_loads: Vec::new(),
             grouper: ToastGrouper::new(),
             toasts: Vec::new(),
             toast_visible: false,
@@ -1154,17 +2227,120 @@ impl NhLogsApp {
         });
     }
 
-    /// Tải /health + trang hiện tại (theo chế độ) ở thread nền.
+    /// Tải tay tab đang mở: ngay lập tức (chỉ chịu trần đồng thời toàn
+    /// app), health đi kèm. Mọi thao tác người dùng cũ (Tải lại, đổi
+    /// lọc/trang/tab, phím tắt, khởi động) giữ nguyên đường này.
     fn start_load(&mut self) {
-        self.start_tab_load(self.active);
+        self.start_tab_load(self.active, LoadKind::Manual, Instant::now());
     }
 
-    fn start_tab_load(&mut self, idx: usize) {
+    /// Cổng vào mọi lần tải bảng: còn chỗ thì tải ngay, hết chỗ thì xếp
+    /// hàng gộp theo tab (lần mới nhất thắng). Quyết định throttle tự
+    /// động nằm ở try_dispatch_auto; tải tay/tải nền đi thẳng qua đây.
+    fn start_tab_load(&mut self, idx: usize, kind: LoadKind, now: Instant) {
+        if self.in_flight_loads >= MAX_CONCURRENT_LOADS {
+            self.enqueue_load(self.tabs[idx].uid, kind);
+            return;
+        }
+        self.spawn_tab_load(idx, kind, now);
+    }
+
+    fn enqueue_load(&mut self, uid: u64, kind: LoadKind) {
+        if let Some(entry) = self.queued_loads.iter_mut().find(|(u, _)| *u == uid) {
+            if kind.queue_priority() > entry.1.queue_priority() {
+                entry.1 = kind;
+            }
+        } else {
+            self.queued_loads.push((uid, kind));
+        }
+    }
+
+    /// Đánh dấu cần tải lại tự động rồi xin cổng 2 giây cho tab đang mở.
+    fn request_auto_reload(&mut self, now: Instant) {
+        let idx = self.active;
+        self.tabs[idx].note_auto_event();
+        self.try_dispatch_auto(idx, now);
+    }
+
+    /// Cho tải tự động của một tab đi qua cổng nếu tới lượt; hết chỗ đồng
+    /// thời thì xếp hàng (dấu cần tải giữ nguyên tới khi tải thật bắt đầu).
+    fn try_dispatch_auto(&mut self, idx: usize, now: Instant) -> bool {
+        if idx >= self.tabs.len()
+            || self.tabs[idx].auto_decision(now) != GateDecision::LoadNow
+        {
+            return false;
+        }
+        let started = self.in_flight_loads < MAX_CONCURRENT_LOADS;
+        self.start_tab_load(idx, LoadKind::Auto, now);
+        started
+    }
+
+    /// Tick cổng tự động cho mọi tab còn dấu cần tải (gọi mỗi frame):
+    /// tôn trọng LIVE/tạm dừng và luật chỉ tự tải ở trang 1 không ô tìm
+    /// của tab đang mở; tab nền chỉ còn dấu của lúc còn đang mở.
+    fn try_auto_reloads(&mut self, now: Instant) {
+        if !self.live_on || self.paused {
+            return;
+        }
+        for idx in 0..self.tabs.len() {
+            if !self.tabs[idx].auto_pending {
+                continue;
+            }
+            if idx == self.active && !self.tabs[idx].can_reload_page() {
+                continue;
+            }
+            self.try_dispatch_auto(idx, now);
+        }
+    }
+
+    /// Rút hàng đợi khi còn chỗ đồng thời. Truy vấn dựng tại lúc tải thật
+    /// nên lọc mới nhất của tab luôn thắng; tải tự động đã bị tải tay xoá
+    /// dấu thì bỏ, tải nền của tab nay đã đang mở cũng bỏ.
+    fn dispatch_queued_loads(&mut self) {
+        let now = Instant::now();
+        while self.in_flight_loads < MAX_CONCURRENT_LOADS && !self.queued_loads.is_empty() {
+            let (uid, kind) = self.queued_loads.remove(0);
+            let Some(idx) = self.tabs.iter().position(|t| t.uid == uid) else {
+                continue;
+            };
+            match kind {
+                LoadKind::Auto => {
+                    if !self.tabs[idx].auto_pending
+                        || !self.live_on
+                        || self.paused
+                        || (idx == self.active && !self.tabs[idx].can_reload_page())
+                    {
+                        continue;
+                    }
+                    if self.tabs[idx].auto_decision(now) != GateDecision::LoadNow {
+                        self.queued_loads.insert(0, (uid, kind));
+                        break;
+                    }
+                    self.spawn_tab_load(idx, kind, now);
+                }
+                LoadKind::Manual => self.spawn_tab_load(idx, kind, now),
+                LoadKind::Background => {
+                    if idx != self.active {
+                        self.spawn_tab_load(idx, kind, now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tải thật một lần tải bảng ở thread nền. Health chỉ kèm tải tay tab
+    /// đang mở; facets đi kèm đúng lần tải này (chế độ Requests). Bất kỳ
+    /// lần tải thật nào cũng xoá dấu cần tải tự động của tab (truy vấn sau
+    /// sự kiện nên đã gồm thay đổi đó) và neo mốc cho cổng 2 giây.
+    fn spawn_tab_load(&mut self, idx: usize, kind: LoadKind, now: Instant) {
         let background = idx != self.active;
+        let include_health = kind.include_health(background);
         let tab = &mut self.tabs[idx];
+        tab.last_load_started = Some(now);
+        tab.auto_pending = false;
         tab.begin_load();
         if background {
-            tab.last_background = Some(Instant::now());
+            tab.last_background = Some(now);
         }
         let generation = tab.load_generation;
         let tab_uid = tab.uid;
@@ -1174,10 +2350,11 @@ impl NhLogsApp {
         let ids = tab.client_ids.clone();
         let mode = tab.mode;
         let ctx_handle = self.ctx_handle.clone();
+        self.in_flight_loads += 1;
         std::thread::spawn(move || {
             match ApiClient::new(&base) {
                 Ok(client) => {
-                    if !background {
+                    if include_health {
                         let _ = tx.send(Msg::Health(client.health()));
                     }
                     match mode {
@@ -1192,7 +2369,7 @@ impl NhLogsApp {
                     }
                 }
                 Err(e) => {
-                    if !background {
+                    if include_health {
                         let _ = tx.send(Msg::Health(Err(e.clone())));
                     }
                     match mode {
@@ -1350,10 +2527,19 @@ impl NhLogsApp {
 
     fn finish_tab_load(&mut self, failed: bool) {
         // Gộp các sự kiện tới nhanh hơn HTTP: vẫn hiện kết quả vừa về,
-        // rồi mới tải bù. Không lặp vô hạn khi chỉ có lỗi, không có SSE mới.
+        // rồi mới tải bù qua cổng tự động 2 giây. Không lặp vô hạn khi
+        // chỉ có lỗi, không có SSE mới: tải bù chỉ chạy khi còn dấu cần
+        // tải tự động, và dấu đó chỉ được đặt bởi sự kiện/poll mới.
         let pending = self.finish_load(failed);
-        if pending && self.handling_active_tab && self.live_on && !self.paused && self.can_reload_page() {
-            self.start_load();
+        // throttle-b: dirty-only (không qua note_auto_event) vẫn hợp nhất
+        // thành dấu auto_pending để tải bù qua cổng 2 giây, thay vì bị
+        // bỏ rơi như throttle-a. Đường lỗi: finish_load đã giữ dirty
+        // (refreshing_dirty) và merge_dirty_follow_up không hợp nhất khi
+        // failed nên không tự tạo vòng lặp khi thiếu SSE mới — trường
+        // hợp pending-sau-lỗi được khóa bởi test.
+        self.merge_dirty_follow_up(pending, failed);
+        if self.handling_active_tab && self.live_on && !self.paused && self.can_reload_page() {
+            self.try_dispatch_auto(self.active, Instant::now());
         }
     }
 
@@ -1364,7 +2550,7 @@ impl NhLogsApp {
         let now = Instant::now();
         for idx in 0..self.tabs.len() {
             if idx != self.active && self.tabs[idx].background_due(now) {
-                self.start_tab_load(idx);
+                self.start_tab_load(idx, LoadKind::Background, now);
             }
         }
     }
@@ -1391,20 +2577,62 @@ impl NhLogsApp {
         }
     }
 
+    /// sseins-a: đối chiếu API đúng MỘT LẦN cho tab đang mở sau khi SSE
+    /// reconnect thành công sau một đợt mất kết nối. Đi qua cổng throttle
+    /// 2 giây như đường fallback (`request_auto_reload`) — không đối chiếu
+    /// định kỳ, không chồng lần tải đang bay. Chỉ chạy khi LIVE bật,
+    /// không tạm dừng và tab đang mở ở trang 1 không ô tìm (đúng luật
+    /// trang-1 của đường tự tải hiện hành); ngoài điều kiện thì bỏ qua
+    /// (tải tay/poll hiện hành lo tiếp).
+    fn reconcile_once_after_reconnect(&mut self) {
+        if !self.live_on || self.paused {
+            return;
+        }
+        if !self.tabs[self.active].can_reload_page() {
+            return;
+        }
+        crate::log::line("sse reconnected after loss — one-shot reconcile via throttle gate");
+        self.request_auto_reload(Instant::now());
+    }
+
     fn handle_sse(&mut self, msg: SseMsg) {
         match msg {
             SseMsg::State(s) => {
                 self.sse_state = s;
+                match s {
+                    ConnState::Reconnecting | ConnState::Lost => {
+                        self.reconnect_tracker.note_down();
+                    }
+                    ConnState::Connected => {
+                        // State(Connected) hiếm khi tới từ vòng lặp nối
+                        // (chủ yếu qua Activity/Event) — vẫn ghi nhận.
+                        if self.reconnect_tracker.note_live()
+                            == ReconnectSignal::ReconnectedAfterLoss
+                        {
+                            self.reconcile_once_after_reconnect();
+                        }
+                    }
+                }
             }
             SseMsg::Activity => {
                 // Byte mới từ stream (kể cả keepalive) = stream còn sống:
                 // làm mới mốc liveness và xoá trạng thái Mất kết nối.
                 self.last_event_at = Some(Instant::now());
                 self.sse_state = ConnState::Connected;
+                if self.reconnect_tracker.note_live()
+                    == ReconnectSignal::ReconnectedAfterLoss
+                {
+                    self.reconcile_once_after_reconnect();
+                }
             }
             SseMsg::Event(ev) => {
                 self.last_event_at = Some(Instant::now());
                 self.sse_state = ConnState::Connected;
+                if self.reconnect_tracker.note_live()
+                    == ReconnectSignal::ReconnectedAfterLoss
+                {
+                    self.reconcile_once_after_reconnect();
+                }
                 match ev {
                     SseEvent::Connected => {}
                     SseEvent::SnapshotReloaded => {}
@@ -1414,14 +2642,39 @@ impl NhLogsApp {
                         }
                     }
                     SseEvent::RequestLogged(item) => {
+                        // Bundle v0.8.25: chuan hoa truong phang tu `request`/
+                        // `prompt`/`session` truoc moi quyet dinh - thieu
+                        // bundle giu nguyen phang (fallback throttle).
+                        let item = item.normalize_with_bundle();
+                        // sseins-a — tab nền: payload đủ + khớp chắc chắn +
+                        // đã load trang 1 -> chèn dòng tại chỗ và giữ badge
+                        // lỗi chưa xem; dirty KHÔNG đặt thêm cho sự kiện
+                        // đã chèn (dòng đã tươi — giữ unseen/dirty semantics
+                        // hiện có cho các sự kiện không chèn được). Không
+                        // khớp / chưa load trang 1 / payload thiếu -> như cũ.
+                        let page_size_now = self.page_size;
                         for (idx, tab) in self.tabs.iter_mut().enumerate() {
                             if idx == self.active {
                                 continue;
                             }
-                            tab.record_background(&item, self.live_on, self.paused);
+                            let inserted_bg = self.live_on
+                                && !self.paused
+                                && match tab.mode {
+                                    ViewMode::Requests => {
+                                        tab.try_insert_live_background(&item, page_size_now)
+                                    }
+                                    ViewMode::Turns => {
+                                        tab.try_insert_live_turn_background(&item, page_size_now)
+                                    }
+                                };
+                            if inserted_bg {
+                                tab.count_unseen_error(&item);
+                            } else {
+                                tab.record_background(&item, self.live_on, self.paused);
+                            }
                         }
                         self.refresh_background();
-                        if item.outcome_category == "final_error" {
+                        if item.effective_outcome() == "final_error" {
                             self.unseen_errors += 1;
                             // Log chẩn đoán (v0.1.13): final_error qua SSE
                             // rất thưa (~1% traffic) nên ghi lại được —
@@ -1437,10 +2690,38 @@ impl NhLogsApp {
                         }
                         // Làm mới dữ liệu theo §8: LIVE bật + không tạm dừng +
                         // trang 1 + không có ô tìm → tải lại trang 1; ngược
-                        // lại chỉ tăng bộ đếm pill.
+                        // lại chỉ tăng bộ đếm pill. throttle-a: Reload ở đây
+                        // chỉ ĐÁNH DẤU cần tải tự động và qua cổng gộp 2 giây
+                        // (try_dispatch_auto trong request_auto_reload), không
+                        // bắn tải ngay theo từng sự kiện; MarkDirty giữ luật
+                        // dirty cũ và cũng đánh dấu cần tải bù qua cổng.
                         match self.live_action(&item, true, self.live_on, self.paused) {
-                            LiveAction::MarkDirty => self.dirty = true,
-                            LiveAction::Reload => self.start_load(),
+                            LiveAction::Insert => {
+                                // sseins-a: chèn dòng vào đầu items, cắt đuôi
+                                // theo page_size, total +1 — KHÔNG gọi API.
+                                // Pill/dirty/selection giữ nguyên (try_insert_live
+                                // không đụng selected/selected_id/panel).
+                                let ps = self.page_size;
+                                let active_mode = self.tabs[self.active].mode;
+                                let inserted = match active_mode {
+                                    ViewMode::Requests => {
+                                        self.tabs[self.active].try_insert_live(&item, ps)
+                                    }
+                                    ViewMode::Turns => {
+                                        self.tabs[self.active].try_insert_live_turn(&item, ps)
+                                    }
+                                };
+                                if !inserted {
+                                    // Race hiếm (trùng/không khớp sau khi
+                                    // live_action đã xét): về đường fallback.
+                                    self.request_auto_reload(Instant::now());
+                                }
+                            }
+                            LiveAction::MarkDirty => {
+                                self.dirty = true;
+                                self.tabs[self.active].note_auto_event();
+                            }
+                            LiveAction::Reload => self.request_auto_reload(Instant::now()),
                             LiveAction::Pill => self.new_rows += 1,
                             LiveAction::Ignore => {}
                         }
@@ -2232,6 +3513,11 @@ impl eframe::App for NhLogsApp {
         // active sang tab đó để handler cũ (Deref) áp đúng chỗ, xong
         // trả active về tab chủ đang xem. Tab đã đóng thì bỏ kết quả.
         while let Ok(msg) = self.rx.try_recv() {
+            // throttle-a: một kết quả bảng về = một chỗ đồng thời được nhả,
+            // kể cả khi kết quả bị bỏ ở các bước đối chiếu phía dưới.
+            if matches!(msg, Msg::Logs { .. } | Msg::Turns { .. }) {
+                self.in_flight_loads = self.in_flight_loads.saturating_sub(1);
+            }
             // Bỏ phản hồi về muộn khi tab đã đổi tập client.
             if let Msg::Logs { tab, clients, .. } | Msg::Turns { tab, clients, .. } = &msg {
                 if !self.tabs.iter().any(|t| t.uid == *tab && t.client_ids == *clients) {
@@ -2361,12 +3647,32 @@ impl eframe::App for NhLogsApp {
                                         client_id: it.client_id.clone(),
                                         client_label: it.client_label.clone(),
                                         model_id: it.model_id.clone(),
-                                        timestamp: it.timestamp,
+                                        timestamp: Some(it.timestamp),
                                         status_code: it.status_code,
                                         final_error_class: it.final_error_class.clone(),
                                         final_error_message: it.final_error_message.clone(),
                                         path_summary: it.path_summary.clone(),
-                                    });
+                                        // sseins-a: mang thêm trường để event dựng từ item vẫn vẽ
+                                        // được dòng/toast đầy đủ như đường SSE.
+                                        session_id: it.session_id.clone(),
+                                        turn_id: it.turn_id.clone(),
+                                        leg_id: it.leg_id.clone(),
+                                        request_type: it.request_type.clone(),
+                                        src_proto: it.src_proto.clone(),
+                                        protocol: it.protocol.clone(),
+                                        input_tokens: Some(it.input_tokens),
+                                        output_tokens: Some(it.output_tokens),
+                                        cached_tokens: Some(it.cached_tokens),
+                                        total_tokens: Some(it.total_tokens),
+                                        cost_vnd: Some(it.cost_vnd),
+                                        latency_ms: Some(it.latency_ms),
+                                        warning_count: it.warning_count,
+                                        drift_count: it.drift_count,
+                                        tags: it.tags.clone(),
+                                        limit_usage: it.limit_usage.clone(),
+                                        trace_id: it.trace_id.clone(),
+                                        ..Default::default()
+                                        });
                                 }
                             }
                         }
@@ -2516,6 +3822,11 @@ impl eframe::App for NhLogsApp {
             self.active = prev_active.min(self.tabs.len() - 1);
             self.handling_active_tab = true;
         }
+        // throttle-a: còn hàng đợi/chỗ trống hoặc còn dấu cần tải tự động
+        // thì cho cổng gộp chạy ngay trong frame này (tải bù sau khi xong,
+        // poll bị cổng giữ lại, hoặc chỗ đồng thời vừa nhả).
+        self.dispatch_queued_loads();
+        self.try_auto_reloads(Instant::now());
         // Còn toast sống thì hẹn frame đều để toast tự hết hạn đúng
         // 10s kể cả khi cửa sổ chính đang rảnh (v0.1.13).
         if !self.toasts.is_empty() {
@@ -2534,17 +3845,41 @@ impl eframe::App for NhLogsApp {
                 has_search: !self.q.trim().is_empty(),
                 since_last_poll: self.last_poll_at.elapsed(),
             };
-            if crate::sse::should_fallback_poll(&gate) && !self.loading {
+            if crate::sse::should_fallback_poll(&gate) {
+                // throttle-a: poll 10 giây giữ nguyên nhịp nhưng đi qua cùng
+                // cổng gộp tự động 2 giây — đang tải dở thì gộp thành tải bù
+                // sau khi xong thay vì chồng thêm một tải.
                 self.last_poll_at = Instant::now();
-                self.start_load();
+                self.request_auto_reload(Instant::now());
             }
         }
-        if self.loading {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        } else if self.live_on {
-            // Nhịp chậm 5s CHỈ để: mốc "mất kết nối >15s" (§3.4) kịp lật trạng
-            // thái và tray tooltip kịp tươi. Ngoài ra UI ngủ theo sự kiện.
-            ctx.request_repaint_after(Duration::from_secs(5));
+        {
+            // throttle-a: hẹn repaint đúng mốc cổng tự động tới lượt (tối
+            // đa còn lại trong khoảng giãn 2 giây) hoặc 100ms khi còn hàng
+            // đợi chờ chỗ đồng thời; nhịp nền bên dưới giữ nguyên.
+            let now = Instant::now();
+            let mut delay: Option<Duration> = if self.loading {
+                Some(Duration::from_millis(500))
+            } else if self.live_on {
+                // Nhịp chậm 5s CHỈ để: mốc "mất kết nối >15s" (§3.4) kịp lật trạng
+                // thái và tray tooltip kịp tươi. Ngoài ra UI ngủ theo sự kiện.
+                Some(Duration::from_secs(5))
+            } else {
+                None
+            };
+            if !self.queued_loads.is_empty() {
+                delay = Some(delay.map_or(Duration::from_millis(100), |d| {
+                    d.min(Duration::from_millis(100))
+                }));
+            }
+            for t in &self.tabs {
+                if let Some(d) = t.auto_retry_delay(now) {
+                    delay = Some(delay.map_or(d, |cur| cur.min(d)));
+                }
+            }
+            if let Some(d) = delay {
+                ctx.request_repaint_after(d);
+            }
         }
 
         // Esc và phím tắt không tác động tới tab/panel dưới Changelog.
