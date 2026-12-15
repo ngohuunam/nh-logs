@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.23**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.24**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -128,6 +128,13 @@ Watchdog của luồng đọc dùng ngưỡng im lặng 20 giây. Mỗi lần n�
 xin ticket mới, chờ lần lượt 1, 2, 4 rồi 8 giây giữa các lần lỗi và
 lặp ở mức 8 giây đến khi có lệnh dừng.
 
+Với `request_logged`, tab đang mở chỉ tự tải lại khi LIVE bật, không
+tạm dừng, ở trang 1 và ô tìm kiếm trống. Khi LIVE bật nhưng thiếu một
+trong các điều kiện còn lại, chỉ tăng pill “dòng mới”. LIVE tắt thì
+không tăng pill. Các yêu cầu tự tải đến trong khi đang tải được gộp
+thành một lần tải bù, không chặn hiển thị kết quả vừa về. Quy tắc này
+độc lập với việc làm mới tab nền (§4).
+
 `should_fallback_poll` và vòng cập nhật trong `src/app.rs` chỉ cho phép
 tải dự phòng khi LIVE bật, không tạm dừng, trạng thái khác `Connected`,
 đang ở trang 1, panel chi tiết đóng, ô tìm kiếm trống và không đang tải.
@@ -146,6 +153,18 @@ bảng. Toast SSE vẫn có thể xuất hiện nếu LIVE và thông báo còn 
   tên riêng. Nút + mở tab mới sao chép bộ lọc của tab hiện tại; đóng
   tab cuối tự mở một tab mặc định. Tab nền khớp lỗi cuối mới nhận số
   đếm lỗi chưa xem; LIVE và toast vẫn toàn cục.
+  - Khi LIVE đang chạy, `request_logged` đánh dấu tab nền có dữ liệu
+    cũ (`dirty`) nếu kết quả và tập Client có thể khớp. Thiếu thông tin
+    thì ưu tiên làm mới; máy chủ vẫn áp dụng đầy đủ bộ lọc khi tải.
+  - Mỗi sự kiện xét tải các tab nền `dirty` chưa bận, tối đa một lần
+    mỗi 10 giây cho từng tab. Tải nền không đổi tab đang xem, không xoá
+    số đỏ. Sự kiện đến trong lúc tải vẫn đánh dấu dữ liệu cũ.
+  - Mở tab xoá số đỏ. Nếu còn `dirty` và LIVE đang chạy, tải ngay,
+    không chờ giới hạn nền; giữ bộ lọc, trang, panel và lượt mở rộng.
+    Cờ được lấy khi bắt đầu tải và khôi phục nếu thất bại.
+  - Khi tắt LIVE hoặc tạm dừng, không đánh dấu hay tự tải thêm. Khi
+    chạy lại, xét ngay các cờ còn giữ theo quy tắc trên. Cờ và mốc
+    thời gian chỉ tồn tại trong phiên.
 - **Thanh lọc:** ô tìm kiếm, chip kết quả kèm số đếm (Tất cả / Thành
   công / Đã cứu / Lỗi cuối / Cổng chặn), preset thời gian, chip triage,
   bộ lọc nâng cao (Leg, Cache, Loại, Client, Lớp lỗi, Tag). Lọc Client

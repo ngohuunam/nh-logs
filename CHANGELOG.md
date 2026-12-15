@@ -9,6 +9,15 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.24 — 2026-12-15
+
+### Sửa lỗi
+
+- Tab nền không còn giữ dữ liệu cũ khi có log mới phù hợp. LIVE làm
+  mới mỗi tab nền tối đa một lần trong 10 giây; nếu vẫn còn thay đổi
+  khi mở tab, ứng dụng tải ngay tại trang và bộ lọc đang xem. Quy tắc
+  pill “dòng mới” của tab đang mở không đổi.
+
 ## v0.1.23 — 2026-12-15
 
 ### Thêm mới

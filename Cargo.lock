@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "nh-logs"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "eframe",
  "image",

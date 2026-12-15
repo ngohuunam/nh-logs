@@ -681,3 +681,42 @@ Requests và Lượt truy vấn song song từng ID, gộp theo thời gian rồ
 
 `cargo test --release`: 78/78, gồm 6 test mới. Build release Linux thành công. Xvfb với fixture riêng dựa trên stub: tab cũ lọc Alpha Lab nhưng cấu hình nhớ 15 client. `results/client-a.open.png` và `client-a.tooltip.png` có menu và tên dài rút gọn. `client-a.two.png` có Alpha Lab và Beta Lab, 8 dòng, cache 75,1%, chi phí 100.000đ. `client-a.turns.png` có cả hai client. Ảnh chụp trước khi thêm chặn phản hồi cũ; đã chạy lại test sau thay đổi. Chưa xác minh tooltip bật lên (ảnh không hiện tooltip), thao tác tìm/chọn hàng loạt, daemon thật và Windows.
 
+
+### Phát hành v0.1.23 (2026-12-15)
+
+Gộp hai đợt qua NH Harness: selection-a (hai chế độ chọn hàng,
+verdict SPEC/QUALITY PASS, 72/72) và client-a (lọc nhiều client +
+Session trước Model + Đường đi hẹp, verdict PASS sau monitor kế
+nhiệm client-b, 78/78). Owner duyệt render, ra lệnh cắt bản
+15:05 +07. Bump một lần 0.1.22→0.1.23, CHANGELOG chốt v0.1.23,
+push base ae6cb5ad bằng nh-logs-push.py, commit/tag
+0bc94656140b99e46e280dc0cdab7356cbb28646, CI run 49494111640
+completed/success, asset nh-logs-v0.1.23-windows-x64.exe
+4.193.792 bytes, sha256
+4681c0bafc57a82a3a1b6fc756894ffa45d3ab65c20cc8f307c3c7803fb35d00.
+Chưa xác nhận chạy thật trên Windows.
+
+## 40. Tự làm mới tab nền theo LIVE (2026-12-15, chưa phát hành)
+
+Trước đây `request_logged` chỉ tải lại tab đang mở; tab đã tải một lần
+có thể hiện dữ liệu cũ khi mở lại. Trong `src/app.rs`, mỗi tab nay giữ
+cờ `dirty` và mốc tải nền riêng. Khi LIVE chạy, xét kết quả và tập
+Client, ưu tiên làm mới nếu sự kiện thiếu thông tin. Mỗi sự kiện xét
+tải các tab nền cũ, không quá một lần/10 giây/tab. Chuyển sang tab còn
+`dirty` (kể cả khi đóng tab bên cạnh đang mở) tải ngay, giữ truy vấn,
+trang, panel và lượt mở rộng. Chỉ mở tab mới xoá số đỏ của tab nền.
+Tắt LIVE hoặc tạm dừng chặn đánh dấu và tự tải; khi chạy lại xét các
+cờ còn tồn. Tab đang mở giữ điều kiện trang 1, ô tìm trống và luật pill.
+
+Tải nền dùng truy vấn của tab đích, không cập nhật health toàn cục.
+Kết quả bảng và facets phải đúng uid và thế hệ tải. Lỗi tải giữ lại
+cờ cũ. Khi SSE dồn dập hơn HTTP, các lần tự tải đang chờ được gộp lại:
+hiện kết quả vừa về trước khi tải bù, không bỏ liên tục mọi phản hồi.
+
+Kiểm chứng Linux: `cargo test --release` 85/85 (7 test mới),
+`cargo build --release` thành công. Xvfb với `scripts/stub_server.py`:
+đang xem Thành công, Lỗi cuối tải nền 1 dòng; sau khi thêm lỗi bằng
+`/__control`, số đỏ tăng từ 1 lên 2. Ctrl+Tab trong khoảng 10 giây
+kích hoạt GET ngay, hiện 2 dòng với `req-injected-1` ở đầu và xoá số
+đỏ trên Lỗi cuối. Lần thử không chuyển tab ghi nhận hai GET nền cách
+nhau khoảng 12 giây. Chưa kiểm chứng trên Windows hoặc daemon thật.

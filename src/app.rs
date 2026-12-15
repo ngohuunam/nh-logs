@@ -17,7 +17,7 @@ use crate::config::{Config, SelectionMode};
 use crate::format;
 use crate::models::{
     HealthResponse, LogDiagnosticsResponse, LogFacets, LogListResponse, LogRequestItem,
-    LogTurnItem, LogTurnListResponse, TurnRequestsResponse,
+    LogTurnItem, LogTurnListResponse, RequestLoggedEvent, TurnRequestsResponse,
 };
 use crate::sse::{ConnState, SseEvent, SseMsg};
 use crate::toast::{ToastAction, ToastGrouper};
@@ -26,9 +26,9 @@ use crate::wire;
 
 pub enum Msg {
     Health(Result<HealthResponse, String>),
-    Logs { tab: u64, clients: Vec<String>, result: Result<LogListResponse, String> },
-    Facets { tab: u64, result: Result<LogFacets, String> },
-    Turns { tab: u64, clients: Vec<String>, result: Result<LogTurnListResponse, String> },
+    Logs { tab: u64, generation: u64, clients: Vec<String>, result: Result<LogListResponse, String> },
+    Facets { tab: u64, generation: u64, result: Result<LogFacets, String> },
+    Turns { tab: u64, generation: u64, clients: Vec<String>, result: Result<LogTurnListResponse, String> },
     TurnChildren {
         tab: u64,
         key: String,
@@ -270,6 +270,130 @@ mod client_tests {
     }
 }
 
+#[cfg(test)]
+mod tab_live_tests {
+    use super::{Duration, Instant, LiveAction, RequestLoggedEvent, Tab};
+
+    fn event(outcome: &str, client: &str) -> RequestLoggedEvent {
+        RequestLoggedEvent {
+            outcome_category: outcome.into(),
+            client_id: client.into(),
+            status_code: 502,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn background_matches_outcome_and_any_selected_client() {
+        let mut tab = Tab::blank(1);
+        tab.client_ids = vec!["a".into(), "b".into()];
+        tab.outcome = "final_error".into();
+        tab.record_background(&event("success", "b"), true, false);
+        tab.record_background(&event("final_error", "c"), true, false);
+        assert!(!tab.dirty);
+        assert_eq!(tab.unseen_errors, 0);
+        tab.record_background(&event("final_error", "b"), true, false);
+        assert!(tab.dirty);
+        assert_eq!(tab.unseen_errors, 1);
+    }
+
+    #[test]
+    fn aliases_and_uncertain_events_are_not_lost() {
+        let mut tab = Tab::blank(1);
+        tab.outcome = "gate_blocked_only".into();
+        assert!(tab.may_match(&event("gate_blocked_all", "a")));
+        assert!(!tab.may_match(&event("success", "a")));
+        tab.outcome = "200".into();
+        assert!(tab.may_match(&event("success", "a")));
+        assert!(!tab.may_match(&event("final_error", "a")));
+        tab.client_ids = vec!["b".into()];
+        assert!(tab.may_match(&RequestLoggedEvent::default()));
+        assert!(tab.may_match(&event("unknown", "b")));
+    }
+
+    #[test]
+    fn activate_dirty_reloads_without_resetting_tab() {
+        let mut tab = Tab::blank(2);
+        tab.loaded_once = true;
+        tab.q = "test".into();
+        tab.page = 3;
+        tab.expanded_turn = Some("turn".into());
+        tab.record_background(&event("final_error", "b"), true, false);
+        assert!(tab.activate(true));
+        tab.begin_load();
+        assert!(!tab.dirty && tab.loading);
+        assert_eq!(tab.unseen_errors, 0);
+        assert_eq!(tab.query(50).page, 3);
+        assert_eq!(tab.query(50).q, "test");
+        assert_eq!(tab.expanded_turn.as_deref(), Some("turn"));
+        tab.finish_load(false);
+        assert!(!tab.activate(true));
+    }
+
+    #[test]
+    fn disabled_or_paused_defers_existing_dirty_without_marking_more() {
+        let mut tab = Tab::blank(2);
+        tab.loaded_once = true;
+        let item = event("success", "a");
+        tab.record_background(&item, false, false);
+        tab.record_background(&item, true, true);
+        assert!(!tab.dirty);
+        tab.record_background(&item, true, false);
+        assert!(!tab.activate(false));
+        assert!(tab.dirty && tab.activate(true));
+    }
+
+    #[test]
+    fn active_live_preserves_pill_rules() {
+        let mut tab = Tab::blank(1);
+        let item = event("success", "a");
+        assert_eq!(tab.live_action(&item, true, false, false), LiveAction::Ignore);
+        assert_eq!(tab.live_action(&item, true, true, true), LiveAction::Pill);
+        assert_eq!(tab.live_action(&item, true, true, false), LiveAction::Reload);
+        tab.page = 2;
+        assert_eq!(tab.live_action(&item, true, true, false), LiveAction::Pill);
+        tab.page = 1;
+        tab.q = "query".into();
+        assert_eq!(tab.live_action(&item, true, true, false), LiveAction::Pill);
+    }
+
+    #[test]
+    fn burst_keeps_current_load_and_requests_one_follow_up() {
+        let mut tab = Tab::blank(1);
+        tab.begin_load();
+        let item = event("success", "a");
+        for _ in 0..5 {
+            let action = tab.live_action(&item, true, true, false);
+            assert_eq!(action, LiveAction::MarkDirty);
+            tab.dirty |= action == LiveAction::MarkDirty;
+        }
+        assert!(tab.finish_load(false));
+        tab.begin_load();
+        assert_eq!(tab.load_generation, 2);
+        assert!(!tab.finish_load(true));
+        assert!(tab.dirty); // lỗi giữ cờ nhưng không tự tạo vòng lặp
+    }
+
+    #[test]
+    fn background_throttles_and_keeps_events_during_load_and_on_error() {
+        let mut tab = Tab::blank(2);
+        let now = Instant::now();
+        tab.record_background(&event("final_error", "a"), true, false);
+        assert!(tab.background_due(now));
+        tab.begin_load();
+        tab.last_background = Some(now);
+        tab.record_background(&event("success", "a"), true, false);
+        assert!(!tab.background_due(now + Duration::from_secs(11)));
+        tab.finish_load(false);
+        assert_eq!(tab.unseen_errors, 1);
+        assert!(!tab.background_due(now + Duration::from_secs(9)));
+        assert!(tab.background_due(now + Duration::from_secs(10)));
+        tab.begin_load();
+        tab.finish_load(true);
+        assert!(tab.dirty);
+    }
+}
+
 struct TurnChildren {
     items: Vec<LogRequestItem>,
     total: i64,
@@ -342,6 +466,10 @@ pub struct Tab {
     loading: bool,
     error: Option<String>,
     loaded_once: bool,
+    dirty: bool,
+    last_background: Option<Instant>,
+    load_generation: u64,
+    refreshing_dirty: bool,
     // chi tiết
     panel: Option<DetailPanel>,
     pending_diag: Option<(String, Result<LogDiagnosticsResponse, String>)>,
@@ -365,7 +493,99 @@ pub struct Tab {
     suppress_diff_toast: bool,
 }
 
+const BACKGROUND_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum LiveAction {
+    Ignore,
+    Pill,
+    Reload,
+    MarkDirty,
+}
+
 impl Tab {
+    // Payload SSE có thể thiếu trường. Chỉ loại khi chắc chắn không khớp.
+    fn may_match(&self, item: &RequestLoggedEvent) -> bool {
+        if !item.client_id.is_empty() && !self.matches_client(&item.client_id) {
+            return false;
+        }
+        let outcome = item.outcome_category.as_str();
+        if !matches!(outcome, "success" | "recovered" | "final_error" | "gate_blocked_all") {
+            return true;
+        }
+        match self.outcome.as_str() {
+            "200" => outcome == "success" || item.status_code == 200 || item.status_code == 0,
+            "gate_blocked_only" => outcome == "gate_blocked_all",
+            "recovered" | "final_error" => self.outcome == outcome,
+            _ => true,
+        }
+    }
+
+    fn can_reload_page(&self) -> bool {
+        self.page == 1 && self.q.trim().is_empty()
+    }
+
+    fn live_action(
+        &self, item: &RequestLoggedEvent, active: bool, live: bool, paused: bool,
+    ) -> LiveAction {
+        if !live {
+            LiveAction::Ignore
+        } else if active {
+            if paused || !self.can_reload_page() {
+                LiveAction::Pill
+            } else if self.loading {
+                LiveAction::MarkDirty
+            } else {
+                LiveAction::Reload
+            }
+        } else if !paused && self.may_match(item) {
+            LiveAction::MarkDirty
+        } else {
+            LiveAction::Ignore
+        }
+    }
+
+    fn record_background(&mut self, item: &RequestLoggedEvent, live: bool, paused: bool) {
+        if self.live_action(item, false, live, paused) == LiveAction::MarkDirty {
+            self.dirty = true;
+        }
+        // Badge chỉ đếm lỗi thực sự khớp, không xoá khi tải nền.
+        if item.outcome_category == "final_error"
+            && (self.outcome.is_empty() || self.outcome == "final_error")
+            && self.matches_client(&item.client_id)
+        {
+            self.unseen_errors += 1;
+        }
+    }
+
+    fn background_due(&self, now: Instant) -> bool {
+        self.dirty && !self.loading && self.last_background
+            .is_none_or(|last| now.duration_since(last) >= BACKGROUND_INTERVAL)
+    }
+
+    fn activate(&mut self, running: bool) -> bool {
+        self.unseen_errors = 0;
+        (!self.loaded_once && !self.loading) || (running && self.dirty)
+    }
+
+    fn begin_load(&mut self) {
+        self.load_generation += 1;
+        self.loading = true;
+        self.error = None;
+        // Lấy cờ ngay: sự kiện mới trong lúc tải phải giữ cờ cho lần sau.
+        self.refreshing_dirty |= std::mem::take(&mut self.dirty);
+    }
+
+    /// Trả về true nếu có sự kiện khác đến sau lúc bắt đầu tải.
+    fn finish_load(&mut self, failed: bool) -> bool {
+        let pending = self.dirty;
+        self.loading = false;
+        self.loaded_once = true;
+        self.dirty |= failed && self.refreshing_dirty;
+        self.refreshing_dirty = false;
+        pending
+    }
+
     fn blank(uid: u64) -> Self {
         Self {
             uid,
@@ -399,6 +619,10 @@ impl Tab {
             loading: false,
             error: None,
             loaded_once: false,
+            dirty: false,
+            last_background: None,
+            load_generation: 0,
+            refreshing_dirty: false,
             panel: None,
             pending_diag: None,
             export_note: None,
@@ -478,6 +702,38 @@ impl Tab {
         t.restore_panel_id = String::new();
         t.restore_expanded = None;
         t
+    }
+
+    fn since_ts(&self) -> Option<f64> {
+        SINCE_PRESETS
+            .iter()
+            .find(|(_, v, _)| *v == self.since_preset)
+            .and_then(|(_, _, secs)| if *secs > 0 { Some(now_epoch() - *secs as f64) } else { None })
+    }
+
+    fn query(&self, page_size: i64) -> LogQuery {
+        LogQuery {
+            page: self.page,
+            page_size,
+            q: self.q.clone(),
+            outcome: self.outcome.clone(),
+            leg_id: self.leg_id.clone(),
+            cache_status: self.cache_status.clone(),
+            request_type: self.request_type.clone(),
+            client_id: self.client_ids.first().cloned().unwrap_or_default(),
+            tag: self.tag_filter.clone(),
+            error_class: self.error_class.clone(),
+            warning_code: String::new(),
+            trace_id: String::new(),
+            since_ts: self.since_ts(),
+            has_failover: self.triage[0],
+            has_drift: self.triage[1],
+            has_warnings: self.triage[2],
+            has_turn_limit: self.triage[3],
+            has_rc11_recovery: self.triage[4],
+            protocol_bridged: self.triage[5],
+            exclude_disconnected: self.triage[6],
+        }
     }
 
     fn matches_client(&self, id: &str) -> bool {
@@ -779,36 +1035,8 @@ impl NhLogsApp {
         app
     }
 
-    fn since_ts(&self) -> Option<f64> {
-        SINCE_PRESETS
-            .iter()
-            .find(|(_, v, _)| *v == self.since_preset)
-            .and_then(|(_, _, secs)| if *secs > 0 { Some(now_epoch() - *secs as f64) } else { None })
-    }
-
     fn query(&self) -> LogQuery {
-        LogQuery {
-            page: self.page,
-            page_size: self.page_size,
-            q: self.q.clone(),
-            outcome: self.outcome.clone(),
-            leg_id: self.leg_id.clone(),
-            cache_status: self.cache_status.clone(),
-            request_type: self.request_type.clone(),
-            client_id: self.client_ids.first().cloned().unwrap_or_default(),
-            tag: self.tag_filter.clone(),
-            error_class: self.error_class.clone(),
-            warning_code: String::new(),
-            trace_id: String::new(),
-            since_ts: self.since_ts(),
-            has_failover: self.triage[0],
-            has_drift: self.triage[1],
-            has_warnings: self.triage[2],
-            has_turn_limit: self.triage[3],
-            has_rc11_recovery: self.triage[4],
-            protocol_bridged: self.triage[5],
-            exclude_disconnected: self.triage[6],
-        }
+        self.tabs[self.active].query(self.page_size)
     }
 
     fn wake_ctx(&self) {
@@ -926,38 +1154,51 @@ impl NhLogsApp {
 
     /// Tải /health + trang hiện tại (theo chế độ) ở thread nền.
     fn start_load(&mut self) {
-        self.loading = true;
-        self.error = None;
-        let tab_uid = self.uid;
+        self.start_tab_load(self.active);
+    }
+
+    fn start_tab_load(&mut self, idx: usize) {
+        let background = idx != self.active;
+        let tab = &mut self.tabs[idx];
+        tab.begin_load();
+        if background {
+            tab.last_background = Some(Instant::now());
+        }
+        let generation = tab.load_generation;
+        let tab_uid = tab.uid;
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
-        let query = self.query();
-        let ids = self.client_ids.clone();
-        let mode = self.mode;
+        let query = tab.query(self.page_size);
+        let ids = tab.client_ids.clone();
+        let mode = tab.mode;
         let ctx_handle = self.ctx_handle.clone();
         std::thread::spawn(move || {
             match ApiClient::new(&base) {
                 Ok(client) => {
-                    let _ = tx.send(Msg::Health(client.health()));
+                    if !background {
+                        let _ = tx.send(Msg::Health(client.health()));
+                    }
                     match mode {
                         ViewMode::Requests => {
-                            let _ = tx.send(Msg::Logs { tab: tab_uid, clients: ids.clone(), result: client.requests_for(&query, &ids) });
+                            let _ = tx.send(Msg::Logs { tab: tab_uid, generation, clients: ids.clone(), result: client.requests_for(&query, &ids) });
                             // facets cho số đếm chip — lỗi thì giữ facets cũ
-                            let _ = tx.send(Msg::Facets { tab: tab_uid, result: client.facets(&query.facets_variant()) });
+                            let _ = tx.send(Msg::Facets { tab: tab_uid, generation, result: client.facets(&query.facets_variant()) });
                         }
                         ViewMode::Turns => {
-                            let _ = tx.send(Msg::Turns { tab: tab_uid, clients: ids.clone(), result: client.turns_for(&query, &ids) });
+                            let _ = tx.send(Msg::Turns { tab: tab_uid, generation, clients: ids.clone(), result: client.turns_for(&query, &ids) });
                         }
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(Msg::Health(Err(e.clone())));
+                    if !background {
+                        let _ = tx.send(Msg::Health(Err(e.clone())));
+                    }
                     match mode {
                         ViewMode::Requests => {
-                            let _ = tx.send(Msg::Logs { tab: tab_uid, clients: ids.clone(), result: Err(e) });
+                            let _ = tx.send(Msg::Logs { tab: tab_uid, generation, clients: ids.clone(), result: Err(e) });
                         }
                         ViewMode::Turns => {
-                            let _ = tx.send(Msg::Turns { tab: tab_uid, clients: ids.clone(), result: Err(e) });
+                            let _ = tx.send(Msg::Turns { tab: tab_uid, generation, clients: ids.clone(), result: Err(e) });
                         }
                     }
                 }
@@ -1105,6 +1346,49 @@ impl NhLogsApp {
         self.sse_stop.store(true, Ordering::Relaxed);
     }
 
+    fn finish_tab_load(&mut self, failed: bool) {
+        // Gộp các sự kiện tới nhanh hơn HTTP: vẫn hiện kết quả vừa về,
+        // rồi mới tải bù. Không lặp vô hạn khi chỉ có lỗi, không có SSE mới.
+        let pending = self.finish_load(failed);
+        if pending && self.handling_active_tab && self.live_on && !self.paused && self.can_reload_page() {
+            self.start_load();
+        }
+    }
+
+    fn refresh_background(&mut self) {
+        if !self.live_on || self.paused {
+            return;
+        }
+        let now = Instant::now();
+        for idx in 0..self.tabs.len() {
+            if idx != self.active && self.tabs[idx].background_due(now) {
+                self.start_tab_load(idx);
+            }
+        }
+    }
+
+    fn resume_live(&mut self, from_pause: bool) {
+        if !self.live_on || self.paused {
+            return;
+        }
+        if self.dirty {
+            self.start_load();
+        } else if from_pause {
+            // Tiếp tục trên tab thường: giữ hành vi về trang 1 như trước.
+            self.new_rows = 0;
+            self.page = 1;
+            self.start_load();
+        }
+        self.refresh_background();
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if !self.paused {
+            self.resume_live(true);
+        }
+    }
+
     fn handle_sse(&mut self, msg: SseMsg) {
         match msg {
             SseMsg::State(s) => {
@@ -1128,17 +1412,15 @@ impl NhLogsApp {
                         }
                     }
                     SseEvent::RequestLogged(item) => {
+                        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+                            if idx == self.active {
+                                continue;
+                            }
+                            tab.record_background(&item, self.live_on, self.paused);
+                        }
+                        self.refresh_background();
                         if item.outcome_category == "final_error" {
                             self.unseen_errors += 1;
-                            // Tab nền đang lọc trúng lỗi này thì hiện số đỏ.
-                            for (i, t) in self.tabs.iter_mut().enumerate() {
-                                if i != self.active
-                                    && (t.outcome.is_empty() || t.outcome == "final_error")
-                                    && t.matches_client(&item.client_id)
-                                {
-                                    t.unseen_errors += 1;
-                                }
-                            }
                             // Log chẩn đoán (v0.1.13): final_error qua SSE
                             // rất thưa (~1% traffic) nên ghi lại được —
                             // lần sau có phàn nàn "không thấy toast" là
@@ -1154,10 +1436,11 @@ impl NhLogsApp {
                         // Làm mới dữ liệu theo §8: LIVE bật + không tạm dừng +
                         // trang 1 + không có ô tìm → tải lại trang 1; ngược
                         // lại chỉ tăng bộ đếm pill.
-                        if self.live_on && !self.paused && self.page == 1 && self.q.trim().is_empty() {
-                            self.start_load();
-                        } else if self.live_on {
-                            self.new_rows += 1;
+                        match self.live_action(&item, true, self.live_on, self.paused) {
+                            LiveAction::MarkDirty => self.dirty = true,
+                            LiveAction::Reload => self.start_load(),
+                            LiveAction::Pill => self.new_rows += 1,
+                            LiveAction::Ignore => {}
                         }
                     }
                 }
@@ -1480,7 +1763,7 @@ impl NhLogsApp {
         if self.panel.is_none() && !self.restore_panel_id.is_empty() {
             let id = self.restore_panel_id.clone();
             self.restore_panel_id = String::new();
-            self.open_detail(&id);
+            self.load_detail(&id);
         }
         if self.expanded_turn.is_none() {
             if let Some((sid, tid)) = self.restore_expanded.take() {
@@ -1505,9 +1788,13 @@ impl NhLogsApp {
         }
         self.active = idx;
         self.renaming = None;
-        self.unseen_errors = 0;
         self.state_dirty = true;
-        if !self.loaded_once {
+        self.activate_tab();
+    }
+
+    fn activate_tab(&mut self) {
+        let running = self.live_on && !self.paused;
+        if self.activate(running) {
             self.start_load();
         }
     }
@@ -1540,10 +1827,7 @@ impl NhLogsApp {
             self.active -= 1;
         } else if idx == self.active {
             self.active = idx.min(self.tabs.len() - 1);
-            self.unseen_errors = 0;
-            if !self.loaded_once {
-                self.start_load();
-            }
+            self.activate_tab();
         }
         self.state_dirty = true;
     }
@@ -1971,6 +2255,14 @@ impl eframe::App for NhLogsApp {
             if let Some(uid) = target_uid {
                 match self.tabs.iter().position(|t| t.uid == uid) {
                     Some(idx) => {
+                        // Bỏ cả bảng lẫn facets cũ nếu đã tải lại sau khi chuyển tab.
+                        if let Msg::Logs { generation, .. } | Msg::Turns { generation, .. }
+                            | Msg::Facets { generation, .. } = &msg
+                        {
+                            if *generation != self.tabs[idx].load_generation {
+                                continue;
+                            }
+                        }
                         self.handling_active_tab = idx == prev_active;
                         self.active = idx;
                     }
@@ -2088,14 +2380,12 @@ impl eframe::App for NhLogsApp {
                     self.note_clients(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())));
                     self.items = res.items;
                     self.reconcile_selection();
-                    self.loading = false;
-                    self.loaded_once = true;
+                    self.finish_tab_load(false);
                     self.restore_tab_state();
                 }
                 Msg::Logs { result: Err(e), .. } => {
                     self.error = Some(e);
-                    self.loading = false;
-                    self.loaded_once = true;
+                    self.finish_tab_load(true);
                 }
                 Msg::Turns { result: Ok(res), .. } => {
                     let pairs: Vec<(String, String)> = res
@@ -2107,14 +2397,12 @@ impl eframe::App for NhLogsApp {
                     self.turns_total = res.total;
                     self.turns_summary = res.summary;
                     self.turns = res.items;
-                    self.loading = false;
-                    self.loaded_once = true;
+                    self.finish_tab_load(false);
                     self.restore_tab_state();
                 }
                 Msg::Turns { result: Err(e), .. } => {
                     self.error = Some(e);
-                    self.loading = false;
-                    self.loaded_once = true;
+                    self.finish_tab_load(true);
                 }
                 Msg::Facets { result: Ok(f), .. } => {
                     self.facets = Some(f);
@@ -2434,12 +2722,7 @@ impl NhLogsApp {
                 }
             }
             TrayAction::TogglePause => {
-                self.paused = !self.paused;
-                if !self.paused {
-                    self.new_rows = 0;
-                    self.page = 1;
-                    self.start_load();
-                }
+                self.toggle_pause();
             }
             TrayAction::OpenWebUi => self.open_web_ui(),
             TrayAction::Quit => self.quit_app(ctx),
@@ -2560,12 +2843,7 @@ impl NhLogsApp {
             self.set_mini(ctx, on);
         }
         if space {
-            self.paused = !self.paused;
-            if !self.paused {
-                self.new_rows = 0;
-                self.page = 1;
-                self.start_load();
-            }
+            self.toggle_pause();
         }
         if one {
             self.set_mode(ViewMode::Requests);
@@ -2634,15 +2912,12 @@ impl NhLogsApp {
                 ui.label(RichText::new(format!("{dot} {state_txt}")).color(dot_color));
                 if self.live_on {
                     if ui.button(if self.paused { "Tiếp tục" } else { "Tạm dừng" }).clicked() {
-                        self.paused = !self.paused;
-                        if !self.paused {
-                            self.new_rows = 0;
-                            self.page = 1;
-                            self.start_load();
-                        }
+                        self.toggle_pause();
                     }
                 }
-                ui.checkbox(&mut self.live_on, "LIVE").on_hover_text("Bật/tắt kênh SSE");
+                if ui.checkbox(&mut self.live_on, "LIVE").on_hover_text("Bật/tắt kênh SSE").changed() {
+                    self.resume_live(false);
+                }
                 // "Chỉ lỗi" là nút BẬT/TẮT (v0.1.7 — bản cũ một chiều: bật
                 // xong bấm nữa không tắt được, chủ phàn nàn 2026-12-09).
                 // selectable_label cho thấy trạng thái đang bật.
