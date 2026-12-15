@@ -9,6 +9,22 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.23 — 2026-12-15
+
+### Thêm mới
+
+- Chọn nhiều client riêng cho từng tab Requests và Lượt. Menu tìm theo tên,
+  chọn hoặc bỏ chọn các kết quả khớp. Danh sách lấy thêm từ log không lọc
+  khi mở ứng dụng, kể cả khi tab đang mở chỉ theo dõi một client.
+- Requests đặt Session trước Model, thu gọn cột Đường đi và giữ thiết lập
+  hiện/ẩn, độ rộng cột đã lưu.
+
+- Bảng Requests có hai chế độ chọn hàng trên thanh phân trang. Dính
+  hàng (mặc định) giữ dải màu đậm theo request khi dữ liệu thay đổi
+  và hiện lại khi mở đúng trang. Cố định vị trí giữ số thứ tự hàng
+  và cập nhật panel chi tiết đang mở theo hàng mới ở vị trí đó.
+  Ứng dụng ghi nhớ chế độ cho lần mở tiếp theo.
+
 ## v0.1.22 — 2026-12-15
 
 ### Thêm mới

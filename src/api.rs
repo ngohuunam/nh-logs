@@ -16,6 +16,8 @@
 //! là client first-party của chính daemon tại origin đó, netloc == Host) —
 //! đúng cơ chế backend thiết kế cho client cùng origin, không phải lách luật.
 
+mod multi;
+
 use crate::models::{
     HealthResponse, LogDiagnosticsResponse, LogFacets, LogListResponse, LogRequestItem,
     LogTurnListResponse, TurnRequestsResponse,
@@ -133,11 +135,12 @@ impl LogQuery {
     }
 
     /// Bản sao cho GET /api/logs/facets: giữ các lọc "nền" (q, khoảng, leg,
-    /// client, tag, lớp lỗi...) nhưng BỎ outcome + cờ triage — để số đếm trên
+    /// tag, lớp lỗi...) nhưng BỎ client, outcome + cờ triage — để số đếm trên
     /// chip phản ánh các lọc còn lại và người dùng thấy được số của mọi lựa
     /// chọn chưa bật (kiểu faceted search chuẩn).
     pub fn facets_variant(&self) -> LogQuery {
         let mut q = self.clone();
+        q.client_id.clear();
         q.outcome = String::new();
         q.has_failover = false;
         q.has_drift = false;

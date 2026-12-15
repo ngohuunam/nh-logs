@@ -199,14 +199,16 @@ impl LogFacets {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct LogListResponse {
+pub struct LogPage<T> {
     #[serde(default)]
     pub total: i64,
     #[serde(default)]
     pub summary: BTreeMap<String, f64>,
     #[serde(default)]
-    pub items: Vec<LogRequestItem>,
+    pub items: Vec<T>,
 }
+
+pub type LogListResponse = LogPage<LogRequestItem>;
 
 /// Một lượt (turn) — port `LogTurnItem` trong screen-logs.ts (SPEC §5.2).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -269,15 +271,7 @@ pub struct LogTurnItem {
     pub tags: Vec<TagItem>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct LogTurnListResponse {
-    #[serde(default)]
-    pub total: i64,
-    #[serde(default)]
-    pub summary: BTreeMap<String, f64>,
-    #[serde(default)]
-    pub items: Vec<LogTurnItem>,
-}
+pub type LogTurnListResponse = LogPage<LogTurnItem>;
 
 /// Trả về của A6: request con của 1 lượt + tổng số thật trong turn_totals.cnt.
 #[derive(Debug, Clone, Default, Deserialize)]

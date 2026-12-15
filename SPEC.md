@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.22**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.23**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -86,7 +86,23 @@ Nguyên tắc bất biến:
 Theo `src/api.rs` và `src/app.rs`, REST có timeout 15 giây. Danh sách
 truyền `page` và `page_size`. UI để trống `warning_code` và `trace_id`.
 Facets và export bỏ phân trang. `facets_variant()` còn bỏ `outcome` và
-các cờ triage. Export giữ bộ lọc của truy vấn.
+các cờ triage và `client_id`: số trên chip luôn phản ánh mọi client
+phù hợp với các bộ lọc nền khác. Export giữ bộ lọc khi chọn tối đa một
+client; chọn nhiều thì báo giới hạn thay vì xuất sai dữ liệu.
+
+Khi khởi động, ứng dụng lấy một trang Requests mới nhất (yêu cầu 1.000
+hàng, không mốc thời gian hay bộ lọc), gộp ID và tên theo `client_id`
+vào `known_clients`. Các trang Requests và Lượt tiếp tục bổ sung danh sách.
+Không đọc danh sách quản trị client. Client chưa từng xuất hiện trong các
+trang này hoặc bộ nhớ cấu hình có thể chưa hiện trong menu.
+
+Với nhiều ID, truy vấn song song theo từng `client_id` (tối đa 6 mỗi đợt).
+Mỗi client lấy từ đầu đến `offset + limit` hoặc hết dữ liệu, chia trang
+không quá 100 hàng. Sắp giảm dần theo `timestamp` (Requests) hoặc
+`started_at` (Lượt), rồi cắt trang toàn cục. Cộng `total` và chi phí một
+lần mỗi client; chi phí trung bình mỗi lượt tính theo số lượt. Cache =
+100 × tổng cached / tổng input; thiếu số thô ở client có dữ liệu hoặc
+mẫu số bằng 0 thì hiện `—`, không lấy trung bình các phần trăm.
 
 Khi thêm tag, client cắt khoảng trắng hai đầu, từ chối chuỗi rỗng,
 ký tự điều khiển hoặc chuỗi dài hơn 64 ký tự Unicode rồi POST JSON
@@ -133,16 +149,31 @@ bảng. Toast SSE vẫn có thể xuất hiện nếu LIVE và thông báo còn 
 - **Thanh lọc:** ô tìm kiếm, chip kết quả kèm số đếm (Tất cả / Thành
   công / Đã cứu / Lỗi cuối / Cổng chặn), preset thời gian, chip triage,
   bộ lọc nâng cao (Leg, Cache, Loại, Client, Lớp lỗi, Tag). Lọc Client
-  là danh sách chọn theo tên hiển thị của các client ứng dụng đã thấy
-  trong dữ liệu log (nhớ trong cấu hình), không bắt nhập mã nội bộ.
+  có nút tóm tắt, menu checkbox rộng 364px, tên dài rút gọn theo pixel
+  kèm tooltip. Ô tìm theo chuỗi con không phân biệt hoa thường và hai
+  nút chọn/bỏ tất cả kết quả khớp nằm trên danh sách cuộn. Bỏ hết =
+  “Tất cả” (không lọc). Mỗi tab lưu `client_ids`, đọc được `client_id`
+  đơn cũ. Tên tự sinh ghi tối đa hai tên và số còn lại. Badge lỗi nền
+  chỉ đếm client trong tập đã chọn hoặc mọi client khi tập rỗng.
 - **Bảng Requests:** hàng cao 25px, mỗi ô một dòng, thống nhất cỡ chữ
-  12. Cột mặc định: Thời gian 130, Loại 104, Client 118, Model 150,
-  Giao thức 86, Đường đi/Nguồn lỗi co giãn (tối thiểu 190), Session
-  130, Tokens 260, Độ trễ 66, Chi phí 66, Tags 84; cột Turn có sẵn
-  nhưng mặc định ẩn. Vùng badge 232px trong cột Đường đi chỉ trừ vào
+  12. Cột mặc định: Thời gian 130, Loại 104, Client 118, Session 130,
+  Model 150, Giao thức 86, Đường đi/Nguồn lỗi co giãn (tối thiểu 150),
+  Turn (ẩn), Tokens/Cache 260, Độ trễ 66, Chi phí 66, Tags 84. Giữ
+  hiện/ẩn và độ rộng đã kéo theo ID cột. Chữ đường đi rút gọn kèm tooltip.
+  Vùng badge tối đa 184px, co theo chiều rộng cột và chỉ trừ vào
   vùng chữ khi hàng thực sự có badge. Chỉ hàng `final_error` nhuộm nền đỏ nhạt; hàng
   đã cứu giữ nền trắng; lỗi phía client dùng badge xám. Giới hạn phiên
   hiển thị dạng chip `sess <đã dùng>/<cho phép> (<tối đa>)`.
+- **Chọn hàng trong bảng Requests.** Bấm một hàng để mở chi tiết hoặc
+  dùng ↑/↓ để di chuyển vùng chọn. Mỗi tab nhớ hàng được chọn riêng.
+  Hai nút trên thanh phân trang đổi chế độ ngay, không tải lại bảng.
+  - **Dính hàng** (mặc định) giữ dải màu đậm theo `request_id` khi LIVE
+    thêm bản ghi hoặc khi tải lại. Nếu hàng nằm ngoài trang đang xem,
+    dải màu ẩn cho đến khi người dùng mở trang chứa hàng đó.
+  - **Cố định vị trí** giữ số thứ tự hàng trên trang. Khi dữ liệu thay
+    đổi, hàng ở vị trí đó được chọn và panel đang mở hiển thị chi tiết
+    của hàng mới. Nếu trang có ít hàng hơn vị trí đã chọn, dải màu ẩn
+    và vị trí được giữ cho trang có đủ hàng. Panel đã đóng vẫn đóng.
 - **Số liệu:** Cache % = `cached ÷ input` (`input_tokens` đã bao gồm
   phần cached theo chuẩn hoá usage của router). Độ trễ hiển thị dạng
   rút gọn (`30s`, `34,5s`, `2,2m`).
@@ -298,6 +329,9 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
   `mini_mode`, token cập nhật, cấu hình
   dịch (nhà cung cấp, URL, key, model, giao thức). `src/config.rs` đặt mặc định 50 dòng,
   `requests`, `1h`, `auto`, LIVE và toast bật, mini và khởi động ẩn tắt.
+  Trường `selection_mode` dùng chung cho các tab Requests, nhận giá trị
+  `sticky_row` (Dính hàng, mặc định nếu cấu hình cũ thiếu trường này)
+  hoặc `fixed_pos` (Cố định vị trí). Chế độ Lượt không dùng trường này.
   Thay đổi trạng thái được ghi gộp cách nhau ít nhất 0,5 giây và ghi
   lần cuối khi thoát, để mở lại ứng dụng khôi phục đúng không gian
   làm việc. Số lỗi chưa xem trên tab và vị trí cuộn bảng không lưu.

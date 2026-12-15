@@ -23,8 +23,8 @@ pub struct TabCfg {
     pub cache_status: String,
     #[serde(default)]
     pub request_type: String,
-    #[serde(default)]
-    pub client_id: String,
+    #[serde(default, alias = "client_id", deserialize_with = "read_client_ids")]
+    pub client_ids: Vec<String>,
     #[serde(default)]
     pub error_class: String,
     #[serde(default)]
@@ -44,6 +44,23 @@ pub struct TabCfg {
     pub expanded: Option<(String, String)>,
 }
 
+// Config trước đây lưu một chuỗi, kể cả chuỗi rỗng (= không lọc).
+fn read_client_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Ids {
+        One(String),
+        Many(Vec<String>),
+    }
+    let ids = match Ids::deserialize(d)? {
+        Ids::One(id) => vec![id],
+        Ids::Many(ids) => ids,
+    };
+    let mut seen = std::collections::HashSet::new();
+    Ok(ids.into_iter().map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty() && seen.insert(id.clone())).collect())
+}
+
 fn default_page() -> i64 {
     1
 }
@@ -59,8 +76,20 @@ pub struct ColCfg {
     pub width: Option<f32>,
 }
 
+/// Cách giữ hàng chọn khi bảng Requests nhận dữ liệu mới.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    FixedPos,
+    #[default]
+    #[serde(other)]
+    StickyRow,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub selection_mode: SelectionMode,
     #[serde(default = "default_base_url")]
     pub base_url: String,
     #[serde(default = "default_page_size")]
@@ -197,6 +226,7 @@ fn default_theme() -> String {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            selection_mode: SelectionMode::default(),
             base_url: default_base_url(),
             page_size: default_page_size(),
             theme: default_theme(),

@@ -13,7 +13,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::api::{ApiClient, LogQuery};
 use crate::badge::{self, BadgeVariant, ChainVariant};
-use crate::config::Config;
+use crate::config::{Config, SelectionMode};
 use crate::format;
 use crate::models::{
     HealthResponse, LogDiagnosticsResponse, LogFacets, LogListResponse, LogRequestItem,
@@ -26,9 +26,9 @@ use crate::wire;
 
 pub enum Msg {
     Health(Result<HealthResponse, String>),
-    Logs { tab: u64, result: Result<LogListResponse, String> },
+    Logs { tab: u64, clients: Vec<String>, result: Result<LogListResponse, String> },
     Facets { tab: u64, result: Result<LogFacets, String> },
-    Turns { tab: u64, result: Result<LogTurnListResponse, String> },
+    Turns { tab: u64, clients: Vec<String>, result: Result<LogTurnListResponse, String> },
     TurnChildren {
         tab: u64,
         key: String,
@@ -45,6 +45,7 @@ pub enum Msg {
         id: String,
         result: Result<LogDiagnosticsResponse, String>,
     },
+    Clients(Vec<(String, String)>),
     TagsList(Vec<String>),
     TagOp {
         id: String,
@@ -133,6 +134,142 @@ enum ViewMode {
     Turns,
 }
 
+struct RequestSelection {
+    index: Option<usize>,
+    id: Option<String>,
+    reload_panel: bool,
+}
+
+/// Giữ khóa của chế độ đang dùng khi hàng không có trên trang này.
+/// Vị trí vượt trang không khớp hàng nào trong vòng vẽ của render_table.
+fn resolve_selection(
+    mode: SelectionMode,
+    items: &[LogRequestItem],
+    index: Option<usize>,
+    id: Option<&str>,
+    panel_id: Option<&str>,
+) -> RequestSelection {
+    match mode {
+        SelectionMode::StickyRow => RequestSelection {
+            index: id.and_then(|key| items.iter().position(|row| row.request_id == key)),
+            id: id.map(str::to_owned),
+            reload_panel: false,
+        },
+        SelectionMode::FixedPos => {
+            let row = index.and_then(|i| items.get(i));
+            RequestSelection {
+                index,
+                id: row.map(|row| row.request_id.clone()),
+                reload_panel: row.zip(panel_id).is_some_and(|(row, old)| row.request_id != old),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::{resolve_selection, Config, LogRequestItem, SelectionMode::*};
+
+    fn rows(ids: &[&str]) -> Vec<LogRequestItem> {
+        ids.iter()
+            .map(|id| LogRequestItem {
+                request_id: id.to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sticky_follows_inserted_rows() {
+        let items = rows(&["new", "a", "b"]);
+        let s = resolve_selection(StickyRow, &items, Some(1), Some("b"), Some("b"));
+        assert_eq!(s.index, Some(2));
+        assert_eq!(s.id.as_deref(), Some("b"));
+        assert!(!s.reload_panel);
+    }
+
+    #[test]
+    fn sticky_hides_then_returns_on_another_page() {
+        let s = resolve_selection(StickyRow, &rows(&["new", "a"]), Some(1), Some("b"), None);
+        assert_eq!(s.index, None);
+        assert_eq!(s.id.as_deref(), Some("b"));
+        let s = resolve_selection(StickyRow, &rows(&["b", "c"]), s.index, s.id.as_deref(), None);
+        assert_eq!(s.index, Some(0));
+        assert!(!s.reload_panel);
+    }
+
+    #[test]
+    fn fixed_retargets_open_panel_only_when_id_changes() {
+        let items = rows(&["new", "a", "b"]);
+        let s = resolve_selection(FixedPos, &items, Some(1), Some("b"), Some("b"));
+        assert_eq!(s.index, Some(1));
+        assert_eq!(s.id.as_deref(), Some("a"));
+        assert!(s.reload_panel);
+        assert!(!resolve_selection(FixedPos, &items, Some(1), Some("a"), Some("a")).reload_panel);
+        assert!(!resolve_selection(FixedPos, &items, Some(1), Some("b"), None).reload_panel);
+    }
+
+    #[test]
+    fn fixed_hides_on_short_page_without_clamping() {
+        let short = rows(&["c"]);
+        let s = resolve_selection(FixedPos, &short, Some(1), Some("b"), Some("b"));
+        assert!(s.index.and_then(|i| short.get(i)).is_none());
+        assert_eq!(s.id, None);
+        assert!(!s.reload_panel);
+        let s = resolve_selection(FixedPos, &rows(&["d", "e"]), s.index, None, Some("b"));
+        assert_eq!(s.index, Some(1));
+        assert_eq!(s.id.as_deref(), Some("e"));
+        assert!(s.reload_panel);
+    }
+
+    #[test]
+    fn selection_mode_defaults_and_round_trips() {
+        let mut cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.selection_mode, StickyRow);
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["selection_mode"], "sticky_row");
+        cfg.selection_mode = FixedPos;
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["selection_mode"], "fixed_pos");
+        assert_eq!(serde_json::from_value::<Config>(json).unwrap().selection_mode, FixedPos);
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::Tab;
+    use crate::config::TabCfg;
+
+    #[test]
+    fn migrate_single_and_round_trip_many() {
+        let old: TabCfg = serde_json::from_str(r#"{"client_id":"a"}"#).unwrap();
+        assert_eq!(old.client_ids, ["a"]);
+        let empty: TabCfg = serde_json::from_str(r#"{"client_id":""}"#).unwrap();
+        assert!(empty.client_ids.is_empty());
+        let cfg: TabCfg = serde_json::from_str(r#"{"client_ids":["a","b","a",""]}"#).unwrap();
+        let tab = Tab::from_cfg(1, &cfg);
+        let saved = serde_json::to_value(tab.to_cfg()).unwrap();
+        assert_eq!(saved["client_ids"], serde_json::json!(["a", "b"]));
+        assert!(saved.get("client_id").is_none());
+    }
+
+    #[test]
+    fn tab_name_uses_two_labels_and_remainder() {
+        let mut tab = Tab::blank(1);
+        tab.client_ids = vec!["a".into(), "b".into(), "c".into()];
+        let name = tab.display_name(&[("a".into(), "Alpha".into()), ("b".into(), "Beta".into())]);
+        assert!(name.contains("Alpha, Beta (+1)"));
+    }
+
+    #[test]
+    fn background_badge_matches_any_selected_or_all() {
+        let mut tab = Tab::blank(1);
+        assert!(tab.matches_client("other"));
+        tab.client_ids = vec!["a".into(), "b".into()];
+        assert!(tab.matches_client("b"));
+        assert!(!tab.matches_client("other"));
+    }
+}
+
 struct TurnChildren {
     items: Vec<LogRequestItem>,
     total: i64,
@@ -179,7 +316,8 @@ pub struct Tab {
     leg_id: String,
     cache_status: String,
     request_type: String,
-    client_id: String,
+    client_ids: Vec<String>,
+    client_search: String,
     error_class: String,
     tag_filter: String,
     since_preset: String,
@@ -191,7 +329,9 @@ pub struct Tab {
     total: i64,
     summary: std::collections::BTreeMap<String, f64>,
     items: Vec<LogRequestItem>,
+    // FixedPos giữ cả vị trí nằm ngoài trang ngắn để dùng lại ở trang dài.
     selected: Option<usize>,
+    selected_id: Option<String>,
     // dữ liệu turns
     turns: Vec<LogTurnItem>,
     turns_total: i64,
@@ -238,7 +378,8 @@ impl Tab {
             leg_id: String::new(),
             cache_status: String::new(),
             request_type: String::new(),
-            client_id: String::new(),
+            client_ids: Vec::new(),
+            client_search: String::new(),
             error_class: String::new(),
             tag_filter: String::new(),
             since_preset: "1h".to_string(),
@@ -249,6 +390,7 @@ impl Tab {
             summary: Default::default(),
             items: Vec::new(),
             selected: None,
+            selected_id: None,
             turns: Vec::new(),
             turns_total: 0,
             turns_summary: Default::default(),
@@ -278,7 +420,7 @@ impl Tab {
         t.leg_id = tc.leg_id.clone();
         t.cache_status = tc.cache_status.clone();
         t.request_type = tc.request_type.clone();
-        t.client_id = tc.client_id.clone();
+        t.client_ids = tc.client_ids.clone();
         t.error_class = tc.error_class.clone();
         t.tag_filter = tc.tag_filter.clone();
         if SINCE_PRESETS.iter().any(|(_, v, _)| *v == tc.since_preset) {
@@ -304,7 +446,7 @@ impl Tab {
             leg_id: self.leg_id.clone(),
             cache_status: self.cache_status.clone(),
             request_type: self.request_type.clone(),
-            client_id: self.client_id.clone(),
+            client_ids: self.client_ids.clone(),
             error_class: self.error_class.clone(),
             tag_filter: self.tag_filter.clone(),
             since_preset: self.since_preset.clone(),
@@ -338,6 +480,26 @@ impl Tab {
         t
     }
 
+    fn matches_client(&self, id: &str) -> bool {
+        self.client_ids.is_empty() || self.client_ids.iter().any(|s| s == id)
+    }
+
+    fn client_summary(&self, known: &[(String, String)], compact: bool) -> String {
+        if self.client_ids.is_empty() {
+            return "Tất cả".into();
+        }
+        let names: Vec<_> = self.client_ids.iter().take(2).map(|id| {
+            let label = known.iter().find(|(key, _)| key == id)
+                .map(|(_, name)| name).filter(|s| !s.is_empty()).unwrap_or(id);
+            if compact { head_truncate(label, 18) } else { label.clone() }
+        }).collect();
+        let mut text = names.join(", ");
+        if self.client_ids.len() > 2 {
+            text.push_str(&format!(" (+{})", self.client_ids.len() - 2));
+        }
+        text
+    }
+
     fn display_name(&self, known_clients: &[(String, String)]) -> String {
         if !self.custom_name.trim().is_empty() {
             return self.custom_name.clone();
@@ -353,13 +515,8 @@ impl Tab {
             "gate_blocked_only" => parts.push("Cổng chặn".to_string()),
             _ => {}
         }
-        if !self.client_id.is_empty() {
-            let label = known_clients
-                .iter()
-                .find(|(id, _)| id == &self.client_id)
-                .map(|(_, l)| l.clone())
-                .unwrap_or_else(|| self.client_id.clone());
-            parts.push(label);
+        if !self.client_ids.is_empty() {
+            parts.push(self.client_summary(known_clients, true));
         }
         if !self.leg_id.is_empty() {
             parts.push(self.leg_id.clone());
@@ -528,7 +685,8 @@ impl NhLogsApp {
                 leg_id: cfg.leg_id.clone(),
                 cache_status: cfg.cache_status.clone(),
                 request_type: cfg.request_type.clone(),
-                client_id: cfg.client_id.clone(),
+                client_ids: (!cfg.client_id.trim().is_empty())
+                    .then(|| cfg.client_id.trim().to_string()).into_iter().collect(),
                 error_class: cfg.error_class.clone(),
                 tag_filter: cfg.tag_filter.clone(),
                 since_preset: cfg.since_preset.clone(),
@@ -614,6 +772,7 @@ impl NhLogsApp {
             handle.spawn_event_pump(atx, app.ctx_handle.clone(), app.cfg.base_url.clone());
             app.tray_rx = Some(arx);
         }
+        app.discover_clients();
         app.start_load();
         app.load_tags_list();
         app.start_sse();
@@ -636,7 +795,7 @@ impl NhLogsApp {
             leg_id: self.leg_id.clone(),
             cache_status: self.cache_status.clone(),
             request_type: self.request_type.clone(),
-            client_id: self.client_id.clone(),
+            client_id: self.client_ids.first().cloned().unwrap_or_default(),
             tag: self.tag_filter.clone(),
             error_class: self.error_class.clone(),
             warning_code: String::new(),
@@ -773,6 +932,7 @@ impl NhLogsApp {
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
         let query = self.query();
+        let ids = self.client_ids.clone();
         let mode = self.mode;
         let ctx_handle = self.ctx_handle.clone();
         std::thread::spawn(move || {
@@ -781,12 +941,12 @@ impl NhLogsApp {
                     let _ = tx.send(Msg::Health(client.health()));
                     match mode {
                         ViewMode::Requests => {
-                            let _ = tx.send(Msg::Logs { tab: tab_uid, result: client.log_requests(&query) });
+                            let _ = tx.send(Msg::Logs { tab: tab_uid, clients: ids.clone(), result: client.requests_for(&query, &ids) });
                             // facets cho số đếm chip — lỗi thì giữ facets cũ
                             let _ = tx.send(Msg::Facets { tab: tab_uid, result: client.facets(&query.facets_variant()) });
                         }
                         ViewMode::Turns => {
-                            let _ = tx.send(Msg::Turns { tab: tab_uid, result: client.log_turns(&query) });
+                            let _ = tx.send(Msg::Turns { tab: tab_uid, clients: ids.clone(), result: client.turns_for(&query, &ids) });
                         }
                     }
                 }
@@ -794,10 +954,10 @@ impl NhLogsApp {
                     let _ = tx.send(Msg::Health(Err(e.clone())));
                     match mode {
                         ViewMode::Requests => {
-                            let _ = tx.send(Msg::Logs { tab: tab_uid, result: Err(e) });
+                            let _ = tx.send(Msg::Logs { tab: tab_uid, clients: ids.clone(), result: Err(e) });
                         }
                         ViewMode::Turns => {
-                            let _ = tx.send(Msg::Turns { tab: tab_uid, result: Err(e) });
+                            let _ = tx.send(Msg::Turns { tab: tab_uid, clients: ids.clone(), result: Err(e) });
                         }
                     }
                 }
@@ -805,6 +965,26 @@ impl NhLogsApp {
             if let Ok(slot) = ctx_handle.lock() {
                 if let Some(ctx) = slot.as_ref() {
                     ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    // Một trang rộng, không kế thừa bất kỳ bộ lọc nào của tab.
+    fn discover_clients(&self) {
+        let tx = self.tx.clone();
+        let base = self.cfg.base_url.clone();
+        let ctx = self.ctx_handle.clone();
+        std::thread::spawn(move || {
+            let Ok(api) = ApiClient::new(&base) else { return };
+            let q = LogQuery { page: 1, page_size: 1000, ..Default::default() };
+            if let Ok(page) = api.log_requests(&q) {
+                let mut seen = std::collections::HashSet::new();
+                let pairs = page.items.into_iter().filter(|r| seen.insert(r.client_id.clone()))
+                    .map(|r| (r.client_id, r.client_label)).collect();
+                let _ = tx.send(Msg::Clients(pairs));
+                if let Ok(slot) = ctx.lock() {
+                    if let Some(ctx) = slot.as_ref() { ctx.request_repaint(); }
                 }
             }
         });
@@ -954,8 +1134,7 @@ impl NhLogsApp {
                             for (i, t) in self.tabs.iter_mut().enumerate() {
                                 if i != self.active
                                     && (t.outcome.is_empty() || t.outcome == "final_error")
-                                    && (t.client_id.is_empty()
-                                        || t.client_id == item.client_id)
+                                    && t.matches_client(&item.client_id)
                                 {
                                     t.unseen_errors += 1;
                                 }
@@ -1037,8 +1216,43 @@ impl NhLogsApp {
 
     // ---------- Chi tiết ----------
 
+    fn select_request(&mut self, index: usize, open: bool) {
+        let Some(row) = self.items.get(index) else { return };
+        let id = row.request_id.clone();
+        self.selected = Some(index);
+        self.selected_id = Some(id.clone());
+        if open || self.panel.as_ref().is_some_and(|p| p.id != id) {
+            self.open_detail(&id);
+        }
+    }
+
+    fn reconcile_selection(&mut self) {
+        if self.mode != ViewMode::Requests {
+            return;
+        }
+        let selection = resolve_selection(
+            self.cfg.selection_mode,
+            &self.items,
+            self.selected,
+            self.selected_id.as_deref(),
+            self.panel.as_ref().map(|p| p.id.as_str()),
+        );
+        self.selected = selection.index;
+        if selection.reload_panel {
+            if let Some(id) = &selection.id {
+                // Cập nhật tự động không đánh dấu đã xem lỗi ở tab nền.
+                self.load_detail(id);
+            }
+        }
+        self.selected_id = selection.id;
+    }
+
     fn open_detail(&mut self, id: &str) {
         self.unseen_errors = 0;
+        self.load_detail(id);
+    }
+
+    fn load_detail(&mut self, id: &str) {
         self.panel = Some(DetailPanel {
             id: id.to_string(),
             detail: None,
@@ -1191,6 +1405,10 @@ impl NhLogsApp {
         if self.exporting {
             return;
         }
+        if self.client_ids.len() > 1 {
+            self.export_note = Some("Xuất file chỉ hỗ trợ một Client hoặc Tất cả (bỏ chọn hết).".into());
+            return;
+        }
         self.exporting = true;
         self.export_note = None;
         let tab_uid = self.uid;
@@ -1340,7 +1558,7 @@ impl NhLogsApp {
             let label = if label.is_empty() { id } else { label };
             match self.cfg.known_clients.iter_mut().find(|(k, _)| k == id) {
                 Some(slot) => {
-                    if slot.1 != label {
+                    if slot.1 != label && (label != id || slot.1.is_empty()) {
                         slot.1 = label.to_string();
                         self.state_dirty = true;
                     }
@@ -1566,7 +1784,7 @@ impl NhLogsApp {
             c.leg_id = cur.leg_id;
             c.cache_status = cur.cache_status;
             c.request_type = cur.request_type;
-            c.client_id = cur.client_id;
+            c.client_id = cur.client_ids.first().cloned().unwrap_or_default();
             c.error_class = cur.error_class;
             c.tag_filter = cur.tag_filter;
             c.since_preset = cur.since_preset;
@@ -1728,6 +1946,12 @@ impl eframe::App for NhLogsApp {
         // active sang tab đó để handler cũ (Deref) áp đúng chỗ, xong
         // trả active về tab chủ đang xem. Tab đã đóng thì bỏ kết quả.
         while let Ok(msg) = self.rx.try_recv() {
+            // Bỏ phản hồi về muộn khi tab đã đổi tập client.
+            if let Msg::Logs { tab, clients, .. } | Msg::Turns { tab, clients, .. } = &msg {
+                if !self.tabs.iter().any(|t| t.uid == *tab && t.client_ids == *clients) {
+                    continue;
+                }
+            }
             let target_uid = match &msg {
                 Msg::Logs { tab, .. }
                 | Msg::Facets { tab, .. }
@@ -1863,9 +2087,7 @@ impl eframe::App for NhLogsApp {
                         .collect();
                     self.note_clients(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())));
                     self.items = res.items;
-                    if self.selected.map(|s| s >= self.items.len()).unwrap_or(false) {
-                        self.selected = None;
-                    }
+                    self.reconcile_selection();
                     self.loading = false;
                     self.loaded_once = true;
                     self.restore_tab_state();
@@ -1967,6 +2189,9 @@ impl eframe::App for NhLogsApp {
                     } else if self.panel.is_none() {
                         self.pending_diag = Some((id, result));
                     }
+                }
+                Msg::Clients(pairs) => {
+                    self.note_clients(pairs.iter().map(|(id, label)| (id.as_str(), label.as_str())));
                 }
                 Msg::TagsList(tags) => {
                     self.all_tags = tags;
@@ -2260,7 +2485,8 @@ impl NhLogsApp {
         self.leg_id.clear();
         self.cache_status.clear();
         self.request_type.clear();
-        self.client_id.clear();
+        self.client_ids.clear();
+        self.client_search.clear();
         self.error_class.clear();
         self.tag_filter.clear();
         self.triage = [false; 7];
@@ -2348,20 +2574,18 @@ impl NhLogsApp {
             self.set_mode(ViewMode::Turns);
         }
         if self.mode == ViewMode::Requests && !self.items.is_empty() {
-            let cur = self.selected.unwrap_or(0);
-            if down {
-                self.selected = Some((cur + 1).min(self.items.len() - 1));
+            let last = self.items.len() - 1;
+            let current = self.selected.filter(|&i| i <= last);
+            if down || up {
+                let next = match current {
+                    Some(i) if up => i.saturating_sub(1),
+                    Some(i) => (i + 1).min(last),
+                    None => 0,
+                };
+                self.select_request(next, enter);
                 self.reveal_selected = true;
-            }
-            if up {
-                self.selected = Some(cur.saturating_sub(1));
-                self.reveal_selected = true;
-            }
-            if enter {
-                if let Some(it) = self.items.get(cur) {
-                    let id = it.request_id.clone();
-                    self.open_detail(&id);
-                }
+            } else if enter {
+                self.select_request(current.unwrap_or(0), true);
             }
         }
     }
@@ -2700,6 +2924,65 @@ impl NhLogsApp {
         }
     }
 
+    fn render_client_filter(&mut self, ui: &mut egui::Ui) {
+        let popup = ui.make_persistent_id(("client_filter", self.uid));
+        let title = format!("Client: {}", self.client_summary(&self.cfg.known_clients, false));
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let label = elide_to_width(ui, &title, font.clone(), 222.0);
+        let button = ui.add_sized([252.0, 24.0], egui::Button::new(format!("{label}  ▾")))
+            .on_hover_text(title);
+        if button.clicked() {
+            self.client_search.clear();
+            ui.memory_mut(|m| m.toggle_popup(popup));
+        }
+        egui::popup::popup_below_widget(ui, popup, &button,
+            egui::popup::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                ui.set_width(364.0);
+                let search = ui.add(egui::TextEdit::singleline(&mut self.client_search)
+                    .hint_text("Tìm client theo tên…"));
+                if button.clicked() { search.request_focus(); }
+                let needle = self.client_search.trim().to_lowercase();
+                let mut choices = self.cfg.known_clients.clone();
+                // ID khôi phục từ config có thể chưa nằm trong trang mới nhất.
+                for id in &self.client_ids {
+                    if !choices.iter().any(|(k, _)| k == id) {
+                        choices.push((id.clone(), id.clone()));
+                    }
+                }
+                choices.retain(|(_, label)| label.to_lowercase().contains(&needle));
+                choices.sort_by_cached_key(|(_, label)| label.to_lowercase());
+                let before = self.client_ids.clone();
+                ui.horizontal(|ui| {
+                    if ui.button("Chọn tất cả").clicked() {
+                        for (id, _) in &choices {
+                            if !self.client_ids.contains(id) { self.client_ids.push(id.clone()); }
+                        }
+                    }
+                    if ui.button("Bỏ chọn tất cả").clicked() {
+                        self.client_ids.retain(|id| !choices.iter().any(|(k, _)| k == id));
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
+                    if choices.is_empty() { ui.label("Không có client phù hợp"); }
+                    for (id, name) in choices {
+                        let mut checked = self.client_ids.contains(&id);
+                        let short = elide_to_width(ui, &name, font.clone(), ui.available_width() - 44.0);
+                        let row = ui.add_sized([ui.available_width(), 28.0],
+                            egui::Checkbox::new(&mut checked, short)).on_hover_text(name);
+                        if row.changed() {
+                            if checked { self.client_ids.push(id); }
+                            else { self.client_ids.retain(|k| k != &id); }
+                        }
+                    }
+                });
+                if before != self.client_ids {
+                    self.state_dirty = true;
+                    self.apply_filter_change();
+                }
+            });
+    }
+
     fn render_filters(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("filters").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -2804,38 +3087,7 @@ impl NhLogsApp {
                         });
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Client:");
-                    // Dropdown theo TÊN hiển thị (v0.1.22) — bản cũ bắt
-                    // gõ client_id nội bộ mà bảng chỉ hiện tên, chủ
-                    // không có cách nào biết mã đó.
-                    let known_clients = self.cfg.known_clients.clone();
-                    let client_label = if self.client_id.is_empty() {
-                        "— Tất cả —".to_string()
-                    } else {
-                        known_clients
-                            .iter()
-                            .find(|(id, _)| id == &self.client_id)
-                            .map(|(_, l)| l.clone())
-                            .unwrap_or_else(|| self.client_id.clone())
-                    };
-                    egui::ComboBox::from_id_salt("client_filter")
-                        .selected_text(client_label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(&mut self.client_id, String::new(), "— Tất cả —")
-                                .changed()
-                            {
-                                self.apply_filter_change();
-                            }
-                            for (id, label) in &known_clients {
-                                if ui
-                                    .selectable_value(&mut self.client_id, id.clone(), label.as_str())
-                                    .changed()
-                                {
-                                    self.apply_filter_change();
-                                }
-                            }
-                        });
+                    self.render_client_filter(ui);
                     ui.label("Lớp lỗi:");
                     egui::ComboBox::from_id_salt("error_class")
                         .selected_text(if self.error_class.is_empty() { "— Tất cả —".to_string() } else { self.error_class.clone() })
@@ -2948,6 +3200,20 @@ impl NhLogsApp {
                     self.page += 1;
                     self.start_load();
                 }
+                if self.mode == ViewMode::Requests {
+                    ui.separator();
+                    for (mode, label) in [
+                        (SelectionMode::StickyRow, "Dính hàng"),
+                        (SelectionMode::FixedPos, "Cố định vị trí"),
+                    ] {
+                        let active = self.cfg.selection_mode == mode;
+                        if pill(ui, label, active, palette::ACCENT).clicked() && !active {
+                            self.cfg.selection_mode = mode;
+                            self.state_dirty = true;
+                            self.reconcile_selection();
+                        }
+                    }
+                }
                 if self.new_rows > 0 {
                     ui.separator();
                     if ui
@@ -3031,10 +3297,10 @@ const REQ_COLS: &[ColDef] = &[
     col("time", "Thời gian", 130.0),
     col("kind", "Loại", 104.0),
     col("client", "Client", 118.0),
+    col("session", "Session", 130.0),
     col("model", "Model", 150.0),
     col("proto", "Giao thức", 86.0),
-    col_flex("path", "Đường đi / Nguồn lỗi", 190.0),
-    col("session", "Session", 130.0),
+    col_flex("path", "Đường đi / Nguồn lỗi", 150.0),
     col_hidden("turn", "Turn", 150.0),
     col_r("tokens", "Tokens / Cache", 260.0),
     col_r("latency", "Độ trễ", 66.0),
@@ -3331,9 +3597,8 @@ impl NhLogsApp {
         const ROW_H: f32 = 25.0;
         const HEADER_H: f32 = 22.0;
         const PAD: f32 = 6.0;
-        // Vùng badge cố định trong ô Đường đi: đủ cho badge lỗi dài nhất
-        // ("Client ngắt (499)") + badge drift ("⚠ Wire (n)") + khoảng hở.
-        const BADGE_ZONE: f32 = 232.0;
+        // Giới hạn vùng badge, luôn chừa chỗ cho chữ đường đi.
+        const BADGE_ZONE: f32 = 184.0;
         let total_w: f32 = widths.iter().sum::<f32>().max(avail);
         let mut xs = vec![0.0f32; widths.len() + 1];
         for i in 0..widths.len() {
@@ -3415,7 +3680,12 @@ impl NhLogsApp {
                 let is_final_error = item.outcome_category == "final_error";
                 let is_selected = self.selected == Some(idx);
                 let fill = if is_selected {
-                    if dark { Color32::from_rgb(0x17, 0x25, 0x54) } else { Color32::from_rgb(0xEF, 0xF6, 0xFF) }
+                    match (self.cfg.selection_mode, dark) {
+                        (SelectionMode::StickyRow, true) => Color32::from_rgb(0x1E, 0x46, 0x8A),
+                        (SelectionMode::StickyRow, false) => Color32::from_rgb(0xBF, 0xDB, 0xFE),
+                        (SelectionMode::FixedPos, true) => Color32::from_rgb(0x17, 0x25, 0x54),
+                        (SelectionMode::FixedPos, false) => Color32::from_rgb(0xEF, 0xF6, 0xFF),
+                    }
                 } else if is_final_error {
                     if dark { Color32::from_rgb(0x2A, 0x12, 0x15) } else { Color32::from_rgb(0xFE, 0xF2, 0xF2) }
                 } else {
@@ -3492,7 +3762,7 @@ impl NhLogsApp {
                     // gửi 2026-12-09 21:00).
                     let has_badge = err_badge.is_some() || drift_label.is_some();
                     let text_zone = if has_badge {
-                        (cell.width() - PAD * 2.0 - BADGE_ZONE).max(50.0)
+                        (cell.width() - PAD * 2.0 - BADGE_ZONE.min(cell.width() * 0.6)).max(36.0)
                     } else {
                         (cell.width() - PAD * 2.0).max(50.0)
                     };
@@ -3587,11 +3857,7 @@ impl NhLogsApp {
         // Cờ reveal chỉ sống đúng một frame render (v0.1.14).
         self.reveal_selected = false;
         if let Some(idx) = clicked.filter(|_| !self.mini_mode) {
-            self.selected = Some(idx);
-            if let Some(it) = self.items.get(idx) {
-                let id = it.request_id.clone();
-                self.open_detail(&id);
-            }
+            self.select_request(idx, true);
         }
     }
 

@@ -659,3 +659,25 @@ Triển khai: state per-tab tách thành struct Tab (bộ lọc, dữ liệu, pa
 Kiểm chứng: build release sạch, test 67/67. Smoke Xvfb stub: thanh tab + tên tự sinh + badge lỗi tab nền (shots/v0222-tabs-1-crop.png), bấm hàng panel dính phải bảng thu nhỏ (v0222-split-crop.png), khôi phục state từ config dựng sẵn — tên tab riêng, lọc Lỗi cuối, panel tự mở đúng request ở độ rộng 520 đã nhớ, cột Model ẩn, Client rộng 170 (v0222-restore1-crop.png), lượt mở rộng tự khôi phục (v0222-restore3-crop.png), menu hiện/ẩn cột (v0222-colmenu2-crop.png), kéo mép cột Client Lượt 118→178px và ghi vào config. Glyph ☰/▾ thiếu trong font nhúng nên nút chỉ ghi "Cột". Chưa xác nhận trên Windows thật; chưa bump/push/tag — chờ lệnh cắt bản.
 
 Bổ sung cùng ngày: chủ chê UI thô, không nhận ra tab (selectable_label phẳng). Thiết kế lại theo mockup v3: palette navy (BG #0B1220, surface #111C33/#16233D, accent #2563EB, danger #DC2626) áp qua Visuals cho mọi widget, bo góc 7–10px; tabbar vẽ tay thẻ bo góc trên, tab đang mở sáng #1B2A47 + vạch xanh 2px, số lỗi chưa xem viên đỏ, nút + viền đứt; chip lọc viên thuốc (Lỗi cuối đỏ, còn lại xanh), gộp hàng preset + kết quả; panel chi tiết nền surface. Smoke: shots/v0222-ui3-crop.png. Tên tab bỏ hậu tố "Tất cả" khi không giới hạn thời gian.
+
+Phát hành v0.1.22 ngày 2026-12-15 theo lệnh của chủ dự án: bump một lần 0.1.21→0.1.22, CHANGELOG + SPEC + M1-REPORT cùng luồng, commit ae6cb5ad4df3804ce020157865af8df971435fa2 trên main + tag v0.1.22, CI completed/success, asset nh-logs-v0.1.22-windows-x64.exe 4.151.808 bytes. Chờ xác nhận chạy thật trên Windows: tab/panel/cột/state khôi phục và giao diện mới.
+
+## 38. Hai chế độ chọn hàng trong bảng Requests (2026-12-15, chưa phát hành)
+
+Trước đây, khi LIVE chèn bản ghi vào đầu bảng, dải chọn giữ nguyên vị trí trong khi panel vẫn hiển thị request cũ. Mỗi tab nay lưu cả chỉ số hàng và `request_id`. Khi nhận `Msg::Logs`, hàm `resolve_selection` xác định lại hàng chọn theo chế độ hiện tại. Các nút trên thanh phân trang đổi chế độ ngay trên dữ liệu đang có. Trường `selection_mode` trong `config.json` lưu lựa chọn dùng chung cho các tab Requests.
+
+- Dính hàng (`sticky_row`, mặc định) tìm lại request theo ID sau mỗi lần tải. Dải màu đậm ẩn khi request rời trang và hiện lại khi mở trang chứa request đó.
+- Cố định vị trí (`fixed_pos`) giữ chỉ số hàng. Nếu request ở vị trí đó thay đổi, ứng dụng nạp lại chi tiết cho panel đang mở. Trang ngắn hơn vị trí đã chọn sẽ ẩn dải và giữ chỉ số để dùng lại.
+
+`cargo test --release` đạt 72/72, gồm 5 kiểm thử mới. `cargo build --release` thành công trên Linux. Với `scripts/stub_server.py` và Xvfb, khi LIVE chèn một request vào đầu bảng, Dính hàng theo `req-stub-gate` từ hàng 3 đến hàng 4. Cố định vị trí giữ hàng 3 và panel đổi từ `req-stub-gate` sang `req-stub-recovered`. Vùng chi tiết sau khi tự đổi khớp với kết quả bấm trực tiếp vào hàng mới. Ảnh bằng chứng lưu tại `results/selection-a.sticky_row.png` và `results/selection-a.fixed_pos.png` trong thư mục công việc.
+
+Đã kiểm tra ↑/↓ ở cả hai chế độ, trường hợp hàng 25 chuyển sang trang kế tiếp và trường hợp vị trí 3 trên trang chỉ có một hàng. Chưa kiểm chứng trên Windows thật.
+
+## 39. Lọc nhiều Client theo tab (2026-12-15, chưa phát hành)
+
+Tab lưu `client_ids`, đọc ID đơn cũ, rút gọn tên và kiểm tra tập cho badge lỗi. Menu checkbox có tìm kiếm và chọn/bỏ theo kết quả khớp. Một trang Requests không lọc (yêu cầu 1.000 dòng) bổ sung danh sách đã nhớ; client chưa gặp trong các trang đã tải có thể chưa hiện.
+
+Requests và Lượt truy vấn song song từng ID, gộp theo thời gian rồi cắt trang. Bỏ kết quả về muộn nếu tập client đã đổi. Facets không lọc client. Cache thiếu số thô hiện —; xuất nhiều ID báo giới hạn. Session trước Model, Đường đi tối thiểu 150px mặc định.
+
+`cargo test --release`: 78/78, gồm 6 test mới. Build release Linux thành công. Xvfb với fixture riêng dựa trên stub: tab cũ lọc Alpha Lab nhưng cấu hình nhớ 15 client. `results/client-a.open.png` và `client-a.tooltip.png` có menu và tên dài rút gọn. `client-a.two.png` có Alpha Lab và Beta Lab, 8 dòng, cache 75,1%, chi phí 100.000đ. `client-a.turns.png` có cả hai client. Ảnh chụp trước khi thêm chặn phản hồi cũ; đã chạy lại test sau thay đổi. Chưa xác minh tooltip bật lên (ảnh không hiện tooltip), thao tác tìm/chọn hàng loạt, daemon thật và Windows.
+
