@@ -9,6 +9,15 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.25 — 2026-12-15
+
+### Thêm mới
+
+- Nút Changelog trên thanh trên cùng mở lịch sử thay đổi ngay trong
+  ứng dụng, không cần mạng. Lần đầu mở sau cập nhật, ứng dụng tự
+  cuộn đến phiên bản mới và tô nổi mục này. Đóng bằng × hoặc Esc
+  để ghi nhớ đã xem và trở lại đúng tab, panel đang mở.
+
 ## v0.1.24 — 2026-12-15
 
 ### Sửa lỗi

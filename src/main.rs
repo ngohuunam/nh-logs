@@ -11,6 +11,7 @@ mod api;
 mod app;
 mod log;
 mod badge;
+mod changelog;
 mod config;
 mod fonts;
 mod format;

@@ -840,6 +840,7 @@ pub struct NhLogsApp {
     // lỗi mở Web UI gần nhất (hiện ở topbar, không nuốt im lặng)
     browser_note: Option<String>,
     show_settings: bool,
+    changelog: Option<crate::changelog::Changelog>,
     theme_applied: bool,
     started_hidden: bool,
     /// v0.1.11: cửa sổ sinh ngoài màn hình 1×1 (start_in_tray) và chưa
@@ -966,6 +967,7 @@ impl NhLogsApp {
         let offscreen_start = cfg.start_in_tray && tray.is_some();
         let saved_mini_mode = cfg.mini_mode;
         let mut app = Self {
+            changelog: crate::changelog::Changelog::on_start(&cfg.changelog_seen_version),
             cfg,
             tabs,
             active,
@@ -2545,7 +2547,10 @@ impl eframe::App for NhLogsApp {
             ctx.request_repaint_after(Duration::from_secs(5));
         }
 
-        self.handle_keys(ctx);
+        // Esc và phím tắt không tác động tới tab/panel dưới Changelog.
+        if self.changelog.is_none() || self.mini_mode {
+            self.handle_keys(ctx);
+        }
         self.render_toast_window(ctx);
         if self.mini_mode {
             // Chế độ thu nhỏ v2: ẨN HẾT — cửa sổ không trang trí, panel
@@ -2626,6 +2631,19 @@ impl eframe::App for NhLogsApp {
             }
         });
         self.render_settings(ctx);
+        // Khi bung từ mini/tray, đợi viewport thực sự lớn lên rồi mới cuộn.
+        if !self.offscreen_start && ctx.screen_rect().height() > 80.0 {
+            if let Some(changelog) = &mut self.changelog {
+                if !changelog.show(ctx) {
+                    self.changelog = None;
+                    self.cfg.changelog_seen_version = crate::changelog::VERSION.to_owned();
+                    if let Err(e) = crate::config::save(&self.cfg) {
+                        self.state_dirty = true;
+                        crate::log::line(&format!("Không lưu được phiên bản Changelog: {e}"));
+                    }
+                }
+            }
+        }
         self.update_tray_tooltip();
     }
 }
@@ -2870,7 +2888,7 @@ impl NhLogsApp {
 
     fn render_topbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("NH Logs");
                 ui.separator();
                 match (&self.health, &self.health_error) {
@@ -2942,6 +2960,9 @@ impl NhLogsApp {
                 }
                 if ui.button("Cấu hình").clicked() {
                     self.show_settings = !self.show_settings;
+                }
+                if ui.button("Changelog").clicked() {
+                    self.changelog = Some(crate::changelog::Changelog::new());
                 }
                 if ui
                     .button("Thu nhỏ")

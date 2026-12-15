@@ -720,3 +720,28 @@ Kiểm chứng Linux: `cargo test --release` 85/85 (7 test mới),
 kích hoạt GET ngay, hiện 2 dòng với `req-injected-1` ở đầu và xoá số
 đỏ trên Lỗi cuối. Lần thử không chuyển tab ghi nhận hai GET nền cách
 nhau khoảng 12 giây. Chưa kiểm chứng trên Windows hoặc daemon thật.
+
+### Phát hành v0.1.24 (2026-12-15)
+
+Tab nền tự cập nhật (tablive-a chết provider, tablive-b kế nhiệm
+verdict SPEC/QUALITY PASS, 85/85). Owner ra lệnh cắt 16:14 +07.
+Bump một lần 0.1.23→0.1.24, push base 0bc9465, commit/tag
+a77cfc5186faaac74361cec163a8cee539a08934, CI run 49505842552
+completed/success, asset nh-logs-v0.1.24-windows-x64.exe
+4.195.328 bytes, sha256
+2d833f9c54e7e13b229b4381e9a0f7872f0e1afd07d544b70fbe3260ba5e04f2.
+Chưa xác nhận chạy thật trên Windows.
+
+## 41. Changelog trong cửa sổ ứng dụng (2026-12-15, chưa phát hành)
+
+`src/changelog.rs` nhúng `CHANGELOG.md` bằng `include_str!`. Parser
+thuần tách tiêu đề phiên bản, mục con, đoạn và gạch đầu dòng; nối
+các dòng bị ngắt trong file và giữ nhãn liên kết dưới dạng chữ.
+Nút Changelog cạnh Cấu hình mở `egui::Window` giữa cửa sổ chính,
+không tạo viewport mới hay thay đổi vòng đời tray. Khi mở, cuộn một
+lần đến đúng tiêu đề `v<CARGO_PKG_VERSION>` có nền nhấn, không kéo
+ngược khi người dùng cuộn sang bản khác.
+
+Nếu `changelog_seen_version` khác phiên bản chạy (kể cả khi trường
+này chưa có), tự hiện ở giao diện đầy đủ. Đóng bằng × hoặc Esc ghi
+phiên bản vào cấu hình; Esc không đóng panel chi tiết bên dưới.

@@ -88,6 +88,9 @@ pub enum SelectionMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Phiên bản cuối đã đóng Changelog; config cũ chưa có = chưa xem.
+    #[serde(default)]
+    pub changelog_seen_version: String,
     #[serde(default)]
     pub selection_mode: SelectionMode,
     #[serde(default = "default_base_url")]
@@ -226,6 +229,7 @@ fn default_theme() -> String {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            changelog_seen_version: String::new(),
             selection_mode: SelectionMode::default(),
             base_url: default_base_url(),
             page_size: default_page_size(),

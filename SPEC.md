@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.24**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.25**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -144,8 +144,8 @@ bảng. Toast SSE vẫn có thể xuất hiện nếu LIVE và thông báo còn 
 ## 4. Giao diện chính
 
 - **Topbar:** trạng thái daemon và routing version, LIVE/Tạm dừng, nút
-  Chỉ lỗi (bật/tắt hai chiều), Mở Web UI, Tải lại, Cấu hình, Thu nhỏ,
-  Cập nhật. Tiêu đề cửa sổ chứa phiên bản: `NH Logs v<x.y.z>`.
+  Chỉ lỗi (bật/tắt hai chiều), Mở Web UI, Tải lại, Cấu hình, Changelog,
+  Thu nhỏ, Cập nhật. Tiêu đề cửa sổ chứa phiên bản: `NH Logs v<x.y.z>`.
 - **Tab:** thanh tab dưới topbar; mỗi tab là một không gian xem độc
   lập gồm chế độ Request/Lượt, toàn bộ bộ lọc, trang, hàng đang chọn
   và panel chi tiết đang mở. Tên tab tự sinh từ bộ lọc (chế độ, kết
@@ -332,6 +332,21 @@ dịch hiển thị gọn trong panel kèm nút Dịch lại. Endpoint của Goo
 Bing là endpoint không chính thức; nếu bị thay đổi hoặc chặn, tính năng
 báo lỗi rõ ràng thay vì treo.
 
+### 7.7 Changelog trong ứng dụng
+
+Nút **Changelog** mở cửa sổ ở giữa ứng dụng, không đổi tab hoặc panel
+chi tiết. Nội dung lấy từ `CHANGELOG.md` nhúng lúc biên dịch, không cần
+file bên ngoài hay kết nối mạng. Mỗi lần mở, cửa sổ cuộn tới tiêu đề
+phiên bản đang chạy và tô nền tiêu đề đó. Cuộn lên hoặc xuống để đọc
+các mục khác. Đóng bằng × hoặc Esc.
+
+Khi khởi động, nếu `changelog_seen_version` khác phiên bản đang chạy,
+ứng dụng tự mở Changelog. Cài mới và cấu hình cũ thiếu trường này
+được xem như chưa đọc. Nếu khởi động dưới khay hoặc ở chế độ thu nhỏ,
+cửa sổ hiện khi trở lại giao diện đầy đủ. Chỉ khi đóng Changelog mới
+ghi phiên bản đã xem vào `config.json`; lần khởi động kế tiếp của cùng
+phiên bản không tự mở lại.
+
 ## 8. Cấu hình và file dữ liệu
 
 Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
@@ -345,7 +360,7 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
   chế độ, bộ lọc gồm chuỗi tìm kiếm, trang, panel chi tiết đang mở,
   lượt đang mở rộng), `detail_width`, `req_cols`/`turn_cols` (hiện/ẩn
   và độ rộng cột), `known_clients`, `live_on`, hình học cửa sổ,
-  `mini_mode`, token cập nhật, cấu hình
+  `mini_mode`, `changelog_seen_version` (mặc định rỗng), token cập nhật, cấu hình
   dịch (nhà cung cấp, URL, key, model, giao thức). `src/config.rs` đặt mặc định 50 dòng,
   `requests`, `1h`, `auto`, LIVE và toast bật, mini và khởi động ẩn tắt.
   Trường `selection_mode` dùng chung cho các tab Requests, nhận giá trị
