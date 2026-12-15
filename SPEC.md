@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.21**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.22**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -123,16 +123,24 @@ bảng. Toast SSE vẫn có thể xuất hiện nếu LIVE và thông báo còn 
 - **Topbar:** trạng thái daemon và routing version, LIVE/Tạm dừng, nút
   Chỉ lỗi (bật/tắt hai chiều), Mở Web UI, Tải lại, Cấu hình, Thu nhỏ,
   Cập nhật. Tiêu đề cửa sổ chứa phiên bản: `NH Logs v<x.y.z>`.
+- **Tab:** thanh tab dưới topbar; mỗi tab là một không gian xem độc
+  lập gồm chế độ Request/Lượt, toàn bộ bộ lọc, trang, hàng đang chọn
+  và panel chi tiết đang mở. Tên tab tự sinh từ bộ lọc (chế độ, kết
+  quả, client, leg, chuỗi tìm kiếm, khoảng thời gian), bấm đúp để đặt
+  tên riêng. Nút + mở tab mới sao chép bộ lọc của tab hiện tại; đóng
+  tab cuối tự mở một tab mặc định. Tab nền khớp lỗi cuối mới nhận số
+  đếm lỗi chưa xem; LIVE và toast vẫn toàn cục.
 - **Thanh lọc:** ô tìm kiếm, chip kết quả kèm số đếm (Tất cả / Thành
   công / Đã cứu / Lỗi cuối / Cổng chặn), preset thời gian, chip triage,
-  bộ lọc nâng cao (Leg, Cache, Loại, Client, Lớp lỗi, Tag). Các bộ lọc ghi trong
-  `Config` và cờ LIVE được khôi phục ở lần mở sau. Chuỗi tìm kiếm, số
-  trang và trạng thái tạm dừng không được lưu.
+  bộ lọc nâng cao (Leg, Cache, Loại, Client, Lớp lỗi, Tag). Lọc Client
+  là danh sách chọn theo tên hiển thị của các client ứng dụng đã thấy
+  trong dữ liệu log (nhớ trong cấu hình), không bắt nhập mã nội bộ.
 - **Bảng Requests:** hàng cao 25px, mỗi ô một dòng, thống nhất cỡ chữ
-  12. Độ rộng cột cố định: Thời gian 130, Loại 104, Client 118, Model
-  172, Giao thức 86, Tokens 292, Độ trễ 66, Chi phí 66, Tags 84; cột
-  Đường đi/Nguồn lỗi co giãn, vùng badge 232px chỉ trừ vào vùng chữ khi
-  hàng thực sự có badge. Chỉ hàng `final_error` nhuộm nền đỏ nhạt; hàng
+  12. Cột mặc định: Thời gian 130, Loại 104, Client 118, Model 150,
+  Giao thức 86, Đường đi/Nguồn lỗi co giãn (tối thiểu 190), Session
+  130, Tokens 260, Độ trễ 66, Chi phí 66, Tags 84; cột Turn có sẵn
+  nhưng mặc định ẩn. Vùng badge 232px trong cột Đường đi chỉ trừ vào
+  vùng chữ khi hàng thực sự có badge. Chỉ hàng `final_error` nhuộm nền đỏ nhạt; hàng
   đã cứu giữ nền trắng; lỗi phía client dùng badge xám. Giới hạn phiên
   hiển thị dạng chip `sess <đã dùng>/<cho phép> (<tối đa>)`.
 - **Số liệu:** Cache % = `cached ÷ input` (`input_tokens` đã bao gồm
@@ -141,19 +149,28 @@ bảng. Toast SSE vẫn có thể xuất hiện nếu LIVE và thông báo còn 
 - **Chế độ Lượt:** mỗi lượt một hàng vẽ tay trên lưới cột cố định như
   bảng Requests (nút mở/thu gọn, Thời gian, Client, Turn/Session co
   giãn, Request, Loại, Giao thức, Tokens/Cache, Chi phí, Độ trễ, Nguồn
-  lỗi, Tags), mở rộng tại chỗ bằng cách bấm cả hàng hoặc nút Mở rộng;
-  request con nạp từng đợt 10, bấm cả hàng request con mở panel chi
-  tiết.
+  lỗi, Tags; cột Session/Turn riêng mặc định ẩn), mở rộng tại chỗ bằng
+  cách bấm cả hàng hoặc nút Mở rộng; request con nạp từng đợt 10, bấm
+  cả hàng request con mở panel chi tiết.
+- **Hiện/ẩn và độ rộng cột:** nút Cột ở hàng lọc mở menu đánh dấu
+  hiện/ẩn từng cột, nhớ riêng cho Request và Lượt. Kéo mép phải tiêu
+  đề cột để tăng/giảm độ rộng (kẹp 40–700px), bấm đúp mép về mặc
+  định; độ rộng được nhớ. Cột co giãn hấp thụ phần thừa trừ khi đã
+  được kéo thành độ rộng cố định, khi đó bảng cuộn ngang lúc tràn.
 - **Phân trang:** phía server, 25/50/100 dòng mỗi trang. Chỉ báo tải
   lại nằm ở thanh phân trang cố định để bảng không xê dịch khi có bản
   ghi mới. Cuộn bảng không bị kéo về hàng đang chọn.
 - **Phím tắt:** Ctrl+F tìm kiếm, F5/Ctrl+R tải lại, Space tạm
   dừng/tiếp tục LIVE, 1/2 chuyển chế độ, ↑/↓ chọn hàng, Esc đóng panel,
-  Ctrl+E xuất CSV, F9 chế độ thu nhỏ.
+  Ctrl+E xuất CSV, F9 chế độ thu nhỏ, Ctrl+T tab mới, Ctrl+W đóng
+  tab, Ctrl+Tab chuyển tab kế.
 
 ## 5. Chi tiết request
 
-Panel trượt phải rộng khoảng 640px gồm: badge loại/client/model/giao
+Panel chi tiết dính phải, liền với bảng theo chiều ngang: mở panel
+thì bảng thu nhỏ, đóng panel bảng bung hết chiều ngang. Độ rộng mặc
+định 460px, kéo vách ngăn để đổi tỉ lệ (kẹp 380–1000px), độ rộng
+được nhớ; panel cuộn riêng. Nội dung gồm: badge loại/client/model/giao
 thức, mã HTTP, badge nguồn lỗi (§6), tokens/cache, chi phí/độ trễ,
 banner thông báo lỗi cuối, danh sách attempt (leg, provider, model,
 giao thức nguồn→đích, key đã che, mã trạng thái, độ trễ, script action,
@@ -274,11 +291,16 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
   nếu JSON hỏng thì nạp mặc định. Lần lưu sau có thể ghi đè file hỏng.
   Nhóm trường chính: `base_url` (mặc định `http://127.0.0.1:8000`),
   `theme` (`auto`/`light`/`dark`), `page_size`, `toast_on_final_error`,
-  `start_in_tray`, `view_mode`, `since_preset`, các bộ lọc ở §4 trừ ô tìm kiếm,
-  `live_on`, hình học cửa sổ, `mini_mode`, token cập nhật, cấu hình
+  `start_in_tray`, `tabs` + `active_tab` (toàn bộ trạng thái từng tab:
+  chế độ, bộ lọc gồm chuỗi tìm kiếm, trang, panel chi tiết đang mở,
+  lượt đang mở rộng), `detail_width`, `req_cols`/`turn_cols` (hiện/ẩn
+  và độ rộng cột), `known_clients`, `live_on`, hình học cửa sổ,
+  `mini_mode`, token cập nhật, cấu hình
   dịch (nhà cung cấp, URL, key, model, giao thức). `src/config.rs` đặt mặc định 50 dòng,
   `requests`, `1h`, `auto`, LIVE và toast bật, mini và khởi động ẩn tắt.
-  Thay đổi trạng thái thông thường được ghi gộp cách nhau ít nhất 2 giây.
+  Thay đổi trạng thái được ghi gộp cách nhau ít nhất 0,5 giây và ghi
+  lần cuối khi thoát, để mở lại ứng dụng khôi phục đúng không gian
+  làm việc. Số lỗi chưa xem trên tab và vị trí cuộn bảng không lưu.
   `github_token` và `translate_ai_key` lưu dưới dạng văn bản rõ trong JSON.
   Dịch mặc định dùng `translate_provider=google` và `translate_ai_protocol=chat`.
 - `nh-logs.log` — log chẩn đoán, ghi nối từng dòng không đệm. Chỉ ghi
@@ -308,7 +330,7 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
 |---|---|
 | D1 | Repo độc lập, ngoài repo NH Router |
 | D2 | egui/eframe làm framework giao diện |
-| D3 | Chi tiết request là panel trượt phải khoảng 640px |
+| D3 | Chi tiết request là panel dính phải, mặc định 460px, kéo đổi tỉ lệ |
 | D4 | Chế độ Request giao trước, chế độ Lượt giao sau |
 | D5 | Toast bật mặc định, chỉ cho `final_error`, có gộp chống spam |
 | D6 | Nếu CSRF chặn ghi tag thì chấp nhận chỉ-đọc, không vòng qua backend (§3.1) |

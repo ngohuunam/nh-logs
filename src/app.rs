@@ -26,19 +26,22 @@ use crate::wire;
 
 pub enum Msg {
     Health(Result<HealthResponse, String>),
-    Logs(Result<LogListResponse, String>),
-    Facets(Result<LogFacets, String>),
-    Turns(Result<LogTurnListResponse, String>),
+    Logs { tab: u64, result: Result<LogListResponse, String> },
+    Facets { tab: u64, result: Result<LogFacets, String> },
+    Turns { tab: u64, result: Result<LogTurnListResponse, String> },
     TurnChildren {
+        tab: u64,
         key: String,
         offset: i64,
         result: Result<TurnRequestsResponse, String>,
     },
     Detail {
+        tab: u64,
         id: String,
         result: Result<(LogRequestItem, String), String>,
     },
     Diagnostics {
+        tab: u64,
         id: String,
         result: Result<LogDiagnosticsResponse, String>,
     },
@@ -48,6 +51,7 @@ pub enum Msg {
         result: Result<(), String>,
     },
     Export {
+        tab: u64,
         format: String,
         result: Result<Vec<u8>, String>,
     },
@@ -156,8 +160,18 @@ struct ToastCard {
     created: Instant,
 }
 
-pub struct NhLogsApp {
-    cfg: Config,
+/// Một tab log (v0.1.22): chế độ + bộ lọc + dữ liệu + panel chi tiết
+/// riêng. NhLogsApp Deref/DerefMut tới tab đang mở nên toàn bộ code
+/// render/handler cũ (self.q, self.items, self.panel…) không đổi;
+/// kết quả thread nền mang uid tab và được áp vào đúng tab đó.
+pub struct Tab {
+    uid: u64,
+    /// Tên chủ tự đặt (bấm đúp); rỗng = tự sinh từ bộ lọc.
+    custom_name: String,
+    /// Panel chi tiết cần khôi phục sau khi tab tải xong (state bền).
+    restore_panel_id: String,
+    /// Lượt cần mở rộng lại sau khi tab Lượt tải xong.
+    restore_expanded: Option<(String, String)>,
     mode: ViewMode,
     // bộ lọc
     q: String,
@@ -174,7 +188,6 @@ pub struct NhLogsApp {
     facets: Option<LogFacets>,
     // dữ liệu requests
     page: i64,
-    page_size: i64,
     total: i64,
     summary: std::collections::BTreeMap<String, f64>,
     items: Vec<LogRequestItem>,
@@ -186,8 +199,6 @@ pub struct NhLogsApp {
     turn_children: HashMap<String, TurnChildren>,
     expanded_turn: Option<String>,
     // trạng thái chung
-    health: Option<HealthResponse>,
-    health_error: Option<String>,
     loading: bool,
     error: Option<String>,
     loaded_once: bool,
@@ -195,18 +206,205 @@ pub struct NhLogsApp {
     panel: Option<DetailPanel>,
     pending_diag: Option<(String, Result<LogDiagnosticsResponse, String>)>,
     // tags
-    all_tags: Vec<String>,
     // export
     export_note: Option<String>,
     exporting: bool,
+    new_rows: i64,
+    unseen_errors: i64,
+    /// v0.1.14: yêu cầu "đưa hàng chọn vào tầm mắt" CHỈ trong đúng
+    /// một frame — đặt bởi điều hướng phím ↑/↓. Bản cũ gọi
+    /// scroll_to_me MỖI frame cho hàng đang chọn: hễ đã bấm vào một
+    /// hàng (chọn còn giữ sau khi đóng panel) là cuộn chuột bị kéo
+    /// ngược về hàng đó mãi — chủ báo 2026-12-10 16:12 "cuộn xuống
+    /// 1 lúc chương trình tự cuộn lại lên đầu, ko xem đc row dưới".
+    reveal_selected: bool,
+    /// v0.1.13: id các request ở trang 1 của lần tải trước — nền cho cơ
+    /// chế toast dự phòng theo DIFF lần tải (xem feed_toast).
+    seen_page_ids: std::collections::HashSet<String>,
+    /// Bỏ qua diff-toast ở lần tải kế tiếp (lần tải đầu, sau đổi lọc).
+    suppress_diff_toast: bool,
+}
+
+impl Tab {
+    fn blank(uid: u64) -> Self {
+        Self {
+            uid,
+            custom_name: String::new(),
+            restore_panel_id: String::new(),
+            restore_expanded: None,
+            mode: ViewMode::Requests,
+            q: String::new(),
+            outcome: String::new(),
+            leg_id: String::new(),
+            cache_status: String::new(),
+            request_type: String::new(),
+            client_id: String::new(),
+            error_class: String::new(),
+            tag_filter: String::new(),
+            since_preset: "1h".to_string(),
+            triage: [false; 7],
+            facets: None,
+            page: 1,
+            total: 0,
+            summary: Default::default(),
+            items: Vec::new(),
+            selected: None,
+            turns: Vec::new(),
+            turns_total: 0,
+            turns_summary: Default::default(),
+            turn_children: HashMap::new(),
+            expanded_turn: None,
+            loading: false,
+            error: None,
+            loaded_once: false,
+            panel: None,
+            pending_diag: None,
+            export_note: None,
+            exporting: false,
+            new_rows: 0,
+            unseen_errors: 0,
+            reveal_selected: false,
+            seen_page_ids: std::collections::HashSet::new(),
+            suppress_diff_toast: true,
+        }
+    }
+
+    fn from_cfg(uid: u64, tc: &crate::config::TabCfg) -> Self {
+        let mut t = Self::blank(uid);
+        t.custom_name = tc.name.clone();
+        t.mode = if tc.view_mode == "turns" { ViewMode::Turns } else { ViewMode::Requests };
+        t.q = tc.q.clone();
+        t.outcome = tc.outcome.clone();
+        t.leg_id = tc.leg_id.clone();
+        t.cache_status = tc.cache_status.clone();
+        t.request_type = tc.request_type.clone();
+        t.client_id = tc.client_id.clone();
+        t.error_class = tc.error_class.clone();
+        t.tag_filter = tc.tag_filter.clone();
+        if SINCE_PRESETS.iter().any(|(_, v, _)| *v == tc.since_preset) {
+            t.since_preset = tc.since_preset.clone();
+        }
+        t.triage = tc.triage;
+        t.page = tc.page.max(1);
+        t.restore_panel_id = tc.panel_request_id.clone();
+        t.restore_expanded = tc.expanded.clone();
+        t
+    }
+
+    fn to_cfg(&self) -> crate::config::TabCfg {
+        crate::config::TabCfg {
+            name: self.custom_name.clone(),
+            view_mode: match self.mode {
+                ViewMode::Requests => "requests",
+                ViewMode::Turns => "turns",
+            }
+            .to_string(),
+            q: self.q.clone(),
+            outcome: self.outcome.clone(),
+            leg_id: self.leg_id.clone(),
+            cache_status: self.cache_status.clone(),
+            request_type: self.request_type.clone(),
+            client_id: self.client_id.clone(),
+            error_class: self.error_class.clone(),
+            tag_filter: self.tag_filter.clone(),
+            since_preset: self.since_preset.clone(),
+            triage: self.triage,
+            page: self.page,
+            panel_request_id: self
+                .panel
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| self.restore_panel_id.clone()),
+            expanded: self
+                .expanded_turn
+                .as_ref()
+                .and_then(|key| {
+                    self.turns
+                        .iter()
+                        .find(|t| &turn_key(t) == key)
+                        .map(|t| (t.session_id.clone(), t.turn_id.clone()))
+                })
+                .or_else(|| self.restore_expanded.clone()),
+        }
+    }
+
+    /// Sao chép bộ lọc sang tab mới (nút +): dữ liệu/panel không theo.
+    fn clone_filters(&self, uid: u64) -> Self {
+        let mut t = Self::from_cfg(uid, &self.to_cfg());
+        t.custom_name = String::new();
+        t.page = 1;
+        t.restore_panel_id = String::new();
+        t.restore_expanded = None;
+        t
+    }
+
+    fn display_name(&self, known_clients: &[(String, String)]) -> String {
+        if !self.custom_name.trim().is_empty() {
+            return self.custom_name.clone();
+        }
+        let mut parts: Vec<String> = vec![match self.mode {
+            ViewMode::Requests => "Request".to_string(),
+            ViewMode::Turns => "Lượt".to_string(),
+        }];
+        match self.outcome.as_str() {
+            "final_error" => parts.push("Lỗi cuối".to_string()),
+            "recovered" => parts.push("Đã cứu".to_string()),
+            "200" => parts.push("Thành công".to_string()),
+            "gate_blocked_only" => parts.push("Cổng chặn".to_string()),
+            _ => {}
+        }
+        if !self.client_id.is_empty() {
+            let label = known_clients
+                .iter()
+                .find(|(id, _)| id == &self.client_id)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| self.client_id.clone());
+            parts.push(label);
+        }
+        if !self.leg_id.is_empty() {
+            parts.push(self.leg_id.clone());
+        }
+        if !self.q.trim().is_empty() {
+            parts.push(format!("“{}”", self.q.trim()));
+        }
+        if parts.len() == 1 {
+            parts.push("Tất cả".to_string());
+        }
+        if !self.since_preset.is_empty() {
+            let preset = SINCE_PRESETS
+                .iter()
+                .find(|(_, v, _)| *v == self.since_preset)
+                .map(|(l, _, _)| *l)
+                .unwrap_or("1H");
+            parts.push(preset.to_string());
+        }
+        parts.join(" · ")
+    }
+}
+
+pub struct NhLogsApp {
+    cfg: Config,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_uid: u64,
+    /// Tab đang đổi tên bằng bấm đúp + nội dung đang gõ.
+    renaming: Option<usize>,
+    rename_buf: String,
+    /// Đang áp kết quả thread nền cho tab đang mở hay tab nền
+    /// (toast diff chỉ bắn cho tab đang mở).
+    handling_active_tab: bool,
+    /// Id đã bắn toast (cả đường SSE lẫn diff) — chống toast trùng.
+    toasted_ids: std::collections::HashSet<String>,
+    page_size: i64,
+    health: Option<HealthResponse>,
+    health_error: Option<String>,
+    all_tags: Vec<String>,
     // SSE / LIVE
     live_on: bool,
     paused: bool,
     sse_state: ConnState,
     sse_routing_version: Option<serde_json::Value>,
     last_event_at: Option<Instant>,
-    new_rows: i64,
-    unseen_errors: i64,
     sse_stop: Arc<AtomicBool>,
     // poll dự phòng khi SSE hỏng (v0.1.2): mốc poll gần nhất
     last_poll_at: Instant,
@@ -236,24 +434,10 @@ pub struct NhLogsApp {
     /// phục vị trí/kích thước, và sync hình học phải bỏ qua trạng thái
     /// sinh này kẻo ghi đè hình học đã nhớ bằng (-32000,-32000)/1×1.
     offscreen_start: bool,
-    /// v0.1.14: yêu cầu "đưa hàng chọn vào tầm mắt" CHỈ trong đúng
-    /// một frame — đặt bởi điều hướng phím ↑/↓. Bản cũ gọi
-    /// scroll_to_me MỖI frame cho hàng đang chọn: hễ đã bấm vào một
-    /// hàng (chọn còn giữ sau khi đóng panel) là cuộn chuột bị kéo
-    /// ngược về hàng đó mãi — chủ báo 2026-12-10 16:12 "cuộn xuống
-    /// 1 lúc chương trình tự cuộn lại lên đầu, ko xem đc row dưới".
-    reveal_selected: bool,
     /// v0.1.13: chế độ thu nhỏ — cửa sổ chỉ còn header + 3 dòng log đầu
     /// tiên, nền trong suốt 65% (opacity 0.65 qua Win32 layered window).
     mini_mode: bool,
     mini_applied: bool,
-    /// v0.1.13: id các request ở trang 1 của lần tải trước — nền cho cơ
-    /// chế toast dự phòng theo DIFF lần tải (xem feed_toast).
-    seen_page_ids: std::collections::HashSet<String>,
-    /// Id đã bắn toast (cả đường SSE lẫn diff) — chống toast trùng.
-    toasted_ids: std::collections::HashSet<String>,
-    /// Bỏ qua diff-toast ở lần tải kế tiếp (lần tải đầu, sau đổi lọc).
-    suppress_diff_toast: bool,
     // cửa sổ đang ẩn xuống tray — khi ẩn, update() tự hẹn repaint 400ms
     // để còn rút sự kiện tray (v0.1.4, xem update()).
     window_hidden: bool,
@@ -279,6 +463,19 @@ pub struct NhLogsApp {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx_handle: Arc<Mutex<Option<egui::Context>>>,
+}
+
+impl std::ops::Deref for NhLogsApp {
+    type Target = Tab;
+    fn deref(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+}
+
+impl std::ops::DerefMut for NhLogsApp {
+    fn deref_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
 }
 
 fn now_epoch() -> f64 {
@@ -319,74 +516,59 @@ fn open_browser(url: &str) -> Result<(), String> {
 impl NhLogsApp {
     pub fn new(cfg: Config) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mode = if cfg.view_mode == "turns" {
-            ViewMode::Turns
-        } else {
-            ViewMode::Requests
-        };
-        // preset lạ (config cũ/hỏng) -> mặc định "1h" như Web UI
-        let since_preset = if SINCE_PRESETS.iter().any(|(_, v, _)| *v == cfg.since_preset) {
-            cfg.since_preset.clone()
-        } else {
-            "1h".to_string()
-        };
         let page_size = cfg.page_size;
-        // v0.1.9: khôi phục bộ lọc + LIVE đã nhớ trong config — mở app là
-        // thấy đúng trạng thái lần trước, không cấu hình lại từ đầu.
-        let saved_outcome = cfg.outcome.clone();
-        let saved_leg_id = cfg.leg_id.clone();
-        let saved_cache_status = cfg.cache_status.clone();
-        let saved_request_type = cfg.request_type.clone();
-        let saved_client_id = cfg.client_id.clone();
-        let saved_error_class = cfg.error_class.clone();
-        let saved_tag_filter = cfg.tag_filter.clone();
-        let saved_triage = cfg.triage;
+        // v0.1.22: khôi phục bộ tab đã nhớ; config cũ (chưa có tabs)
+        // dựng một tab từ các trường bộ lọc đơn của v0.1.9.
+        let tab_cfgs: Vec<crate::config::TabCfg> = if cfg.tabs.is_empty() {
+            vec![crate::config::TabCfg {
+                name: String::new(),
+                view_mode: cfg.view_mode.clone(),
+                q: String::new(),
+                outcome: cfg.outcome.clone(),
+                leg_id: cfg.leg_id.clone(),
+                cache_status: cfg.cache_status.clone(),
+                request_type: cfg.request_type.clone(),
+                client_id: cfg.client_id.clone(),
+                error_class: cfg.error_class.clone(),
+                tag_filter: cfg.tag_filter.clone(),
+                since_preset: cfg.since_preset.clone(),
+                triage: cfg.triage,
+                page: 1,
+                panel_request_id: String::new(),
+                expanded: None,
+            }]
+        } else {
+            cfg.tabs.clone()
+        };
+        let tabs: Vec<Tab> = tab_cfgs
+            .iter()
+            .enumerate()
+            .map(|(i, tc)| Tab::from_cfg(i as u64 + 1, tc))
+            .collect();
+        let next_tab_uid = tabs.len() as u64 + 1;
+        let active = cfg.active_tab.min(tabs.len() - 1);
         let saved_live_on = cfg.live_on;
         let tray = crate::tray::create("NH Logs — đang kết nối…");
         let offscreen_start = cfg.start_in_tray && tray.is_some();
         let saved_mini_mode = cfg.mini_mode;
         let mut app = Self {
             cfg,
-            mode,
-            q: String::new(),
-            outcome: saved_outcome,
-            leg_id: saved_leg_id,
-            cache_status: saved_cache_status,
-            request_type: saved_request_type,
-            client_id: saved_client_id,
-            error_class: saved_error_class,
-            tag_filter: saved_tag_filter,
-            since_preset,
-            triage: saved_triage,
-            facets: None,
-            page: 1,
+            tabs,
+            active,
+            next_tab_uid,
+            renaming: None,
+            rename_buf: String::new(),
+            handling_active_tab: true,
+            toasted_ids: std::collections::HashSet::new(),
             page_size,
-            total: 0,
-            summary: Default::default(),
-            items: Vec::new(),
-            selected: None,
-            turns: Vec::new(),
-            turns_total: 0,
-            turns_summary: Default::default(),
-            turn_children: HashMap::new(),
-            expanded_turn: None,
             health: None,
             health_error: None,
-            loading: false,
-            error: None,
-            loaded_once: false,
-            panel: None,
-            pending_diag: None,
             all_tags: Vec::new(),
-            export_note: None,
-            exporting: false,
             live_on: saved_live_on,
             paused: false,
             sse_state: ConnState::Reconnecting,
             sse_routing_version: None,
             last_event_at: None,
-            new_rows: 0,
-            unseen_errors: 0,
             sse_stop: Arc::new(AtomicBool::new(false)),
             last_poll_at: Instant::now(),
             grouper: ToastGrouper::new(),
@@ -402,7 +584,6 @@ impl NhLogsApp {
             theme_applied: false,
             started_hidden: false,
             offscreen_start,
-            reveal_selected: false,
             mini_mode: saved_mini_mode,
             mini_applied: false,
             update_state: UpdateState::Idle,
@@ -417,9 +598,6 @@ impl NhLogsApp {
             ),
             update_quiet: false,
             update_checked_once: false,
-            seen_page_ids: std::collections::HashSet::new(),
-            toasted_ids: std::collections::HashSet::new(),
-            suppress_diff_toast: true,
             window_hidden: false,
             state_dirty: false,
             last_state_save: Instant::now(),
@@ -591,6 +769,7 @@ impl NhLogsApp {
     fn start_load(&mut self) {
         self.loading = true;
         self.error = None;
+        let tab_uid = self.uid;
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
         let query = self.query();
@@ -602,12 +781,12 @@ impl NhLogsApp {
                     let _ = tx.send(Msg::Health(client.health()));
                     match mode {
                         ViewMode::Requests => {
-                            let _ = tx.send(Msg::Logs(client.log_requests(&query)));
+                            let _ = tx.send(Msg::Logs { tab: tab_uid, result: client.log_requests(&query) });
                             // facets cho số đếm chip — lỗi thì giữ facets cũ
-                            let _ = tx.send(Msg::Facets(client.facets(&query.facets_variant())));
+                            let _ = tx.send(Msg::Facets { tab: tab_uid, result: client.facets(&query.facets_variant()) });
                         }
                         ViewMode::Turns => {
-                            let _ = tx.send(Msg::Turns(client.log_turns(&query)));
+                            let _ = tx.send(Msg::Turns { tab: tab_uid, result: client.log_turns(&query) });
                         }
                     }
                 }
@@ -615,10 +794,10 @@ impl NhLogsApp {
                     let _ = tx.send(Msg::Health(Err(e.clone())));
                     match mode {
                         ViewMode::Requests => {
-                            let _ = tx.send(Msg::Logs(Err(e)));
+                            let _ = tx.send(Msg::Logs { tab: tab_uid, result: Err(e) });
                         }
                         ViewMode::Turns => {
-                            let _ = tx.send(Msg::Turns(Err(e)));
+                            let _ = tx.send(Msg::Turns { tab: tab_uid, result: Err(e) });
                         }
                     }
                 }
@@ -771,6 +950,16 @@ impl NhLogsApp {
                     SseEvent::RequestLogged(item) => {
                         if item.outcome_category == "final_error" {
                             self.unseen_errors += 1;
+                            // Tab nền đang lọc trúng lỗi này thì hiện số đỏ.
+                            for (i, t) in self.tabs.iter_mut().enumerate() {
+                                if i != self.active
+                                    && (t.outcome.is_empty() || t.outcome == "final_error")
+                                    && (t.client_id.is_empty()
+                                        || t.client_id == item.client_id)
+                                {
+                                    t.unseen_errors += 1;
+                                }
+                            }
                             // Log chẩn đoán (v0.1.13): final_error qua SSE
                             // rất thưa (~1% traffic) nên ghi lại được —
                             // lần sau có phàn nàn "không thấy toast" là
@@ -861,6 +1050,7 @@ impl NhLogsApp {
             tag_error: None,
         });
         self.pending_diag = None;
+        let tab_uid = self.uid;
         // A4 + A5 song song (2 thread), đúng Promise.allSettled của Web UI.
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
@@ -872,7 +1062,7 @@ impl NhLogsApp {
                 Ok(c) => c.request_detail_raw(&id_owned),
                 Err(e) => Err(e),
             };
-            let _ = tx.send(Msg::Detail { id: id_owned, result });
+            let _ = tx.send(Msg::Detail { tab: tab_uid, id: id_owned, result });
             if let Ok(slot) = ctx_handle.lock() {
                 if let Some(ctx) = slot.as_ref() {
                     ctx.request_repaint();
@@ -887,7 +1077,7 @@ impl NhLogsApp {
                 Ok(c) => c.request_diagnostics(&id2),
                 Err(e) => Err(e),
             };
-            let _ = tx2.send(Msg::Diagnostics { id: id2, result });
+            let _ = tx2.send(Msg::Diagnostics { tab: tab_uid, id: id2, result });
             if let Ok(slot) = ctx2.lock() {
                 if let Some(ctx) = slot.as_ref() {
                     ctx.request_repaint();
@@ -901,6 +1091,7 @@ impl NhLogsApp {
         if let Some(p) = &mut self.panel {
             p.diag_loading = true;
         }
+        let tab_uid = self.uid;
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
         let ctx_handle = self.ctx_handle.clone();
@@ -911,7 +1102,7 @@ impl NhLogsApp {
                 Ok(c) => c.request_detail_raw(&id_owned),
                 Err(e) => Err(e),
             };
-            let _ = tx.send(Msg::Detail { id: id_owned, result });
+            let _ = tx.send(Msg::Detail { tab: tab_uid, id: id_owned, result });
             if let Ok(slot) = ctx_handle.lock() {
                 if let Some(ctx) = slot.as_ref() {
                     ctx.request_repaint();
@@ -926,7 +1117,7 @@ impl NhLogsApp {
                 Ok(c) => c.request_diagnostics(&id2),
                 Err(e) => Err(e),
             };
-            let _ = tx2.send(Msg::Diagnostics { id: id2, result });
+            let _ = tx2.send(Msg::Diagnostics { tab: tab_uid, id: id2, result });
             if let Ok(slot) = ctx2.lock() {
                 if let Some(ctx) = slot.as_ref() {
                     ctx.request_repaint();
@@ -975,6 +1166,7 @@ impl NhLogsApp {
         }
         entry.loading = true;
         entry.error = None;
+        let tab_uid = self.uid;
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
         let ctx_handle = self.ctx_handle.clone();
@@ -984,7 +1176,7 @@ impl NhLogsApp {
                 Ok(c) => c.turn_requests(&sid, &tid, offset, 10),
                 Err(e) => Err(e),
             };
-            let _ = tx.send(Msg::TurnChildren { key, offset, result });
+            let _ = tx.send(Msg::TurnChildren { tab: tab_uid, key, offset, result });
             if let Ok(slot) = ctx_handle.lock() {
                 if let Some(ctx) = slot.as_ref() {
                     ctx.request_repaint();
@@ -1001,6 +1193,7 @@ impl NhLogsApp {
         }
         self.exporting = true;
         self.export_note = None;
+        let tab_uid = self.uid;
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
         let ctx_handle = self.ctx_handle.clone();
@@ -1016,7 +1209,7 @@ impl NhLogsApp {
                 Ok(c) => c.export(&fmt_owned, &view, &query),
                 Err(e) => Err(e),
             };
-            let _ = tx.send(Msg::Export { format: fmt_owned, result });
+            let _ = tx.send(Msg::Export { tab: tab_uid, format: fmt_owned, result });
             if let Ok(slot) = ctx_handle.lock() {
                 if let Some(ctx) = slot.as_ref() {
                     ctx.request_repaint();
@@ -1056,13 +1249,107 @@ impl NhLogsApp {
     fn set_mode(&mut self, mode: ViewMode) {
         if self.mode != mode {
             self.mode = mode;
-            self.cfg.view_mode = match mode {
-                ViewMode::Requests => "requests",
-                ViewMode::Turns => "turns",
-            }
-            .to_string();
-            let _ = crate::config::save(&self.cfg);
+            self.state_dirty = true;
             self.apply_filter_change();
+        }
+    }
+
+    // ---------- Tab (v0.1.22) ----------
+
+    /// Khôi phục panel chi tiết + lượt mở rộng đã nhớ của tab (state
+    /// bền qua lần mở app) — chạy sau lần tải đầu của tab.
+    fn restore_tab_state(&mut self) {
+        if self.panel.is_none() && !self.restore_panel_id.is_empty() {
+            let id = self.restore_panel_id.clone();
+            self.restore_panel_id = String::new();
+            self.open_detail(&id);
+        }
+        if self.expanded_turn.is_none() {
+            if let Some((sid, tid)) = self.restore_expanded.take() {
+                if let Some(turn) = self
+                    .turns
+                    .iter()
+                    .find(|t| t.session_id == sid && t.turn_id == tid)
+                    .cloned()
+                {
+                    self.expanded_turn = Some(turn_key(&turn));
+                    if !self.turn_children.contains_key(&turn_key(&turn)) {
+                        self.load_turn_children(&turn, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn switch_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || idx == self.active {
+            return;
+        }
+        self.active = idx;
+        self.renaming = None;
+        self.unseen_errors = 0;
+        self.state_dirty = true;
+        if !self.loaded_once {
+            self.start_load();
+        }
+    }
+
+    /// Tab mới sao chép bộ lọc của tab hiện tại (nút + / Ctrl+T).
+    fn new_tab(&mut self) {
+        let uid = self.next_tab_uid;
+        self.next_tab_uid += 1;
+        let tab = self.tabs[self.active].clone_filters(uid);
+        self.tabs.insert(self.active + 1, tab);
+        self.active += 1;
+        self.renaming = None;
+        self.state_dirty = true;
+        self.start_load();
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        self.renaming = None;
+        if self.tabs.is_empty() {
+            let uid = self.next_tab_uid;
+            self.next_tab_uid += 1;
+            self.tabs.push(Tab::blank(uid));
+            self.active = 0;
+            self.start_load();
+        } else if idx < self.active {
+            self.active -= 1;
+        } else if idx == self.active {
+            self.active = idx.min(self.tabs.len() - 1);
+            self.unseen_errors = 0;
+            if !self.loaded_once {
+                self.start_load();
+            }
+        }
+        self.state_dirty = true;
+    }
+
+    /// Ghi nhớ client đã thấy (id + tên hiển thị) cho dropdown lọc
+    /// Client theo tên — chủ không phải gõ mã nội bộ nữa.
+    fn note_clients<'a>(&mut self, pairs: impl Iterator<Item = (&'a str, &'a str)>) {
+        for (id, label) in pairs {
+            if id.is_empty() {
+                continue;
+            }
+            let label = if label.is_empty() { id } else { label };
+            match self.cfg.known_clients.iter_mut().find(|(k, _)| k == id) {
+                Some(slot) => {
+                    if slot.1 != label {
+                        slot.1 = label.to_string();
+                        self.state_dirty = true;
+                    }
+                }
+                None => {
+                    self.cfg.known_clients.push((id.to_string(), label.to_string()));
+                    self.state_dirty = true;
+                }
+            }
         }
     }
 }
@@ -1261,15 +1548,29 @@ impl NhLogsApp {
     /// sau reset được nhớ như mọi thay đổi khác.
     fn sync_persisted_state(&mut self, ctx: &egui::Context) {
         {
+            let tabs_cfg: Vec<crate::config::TabCfg> =
+                self.tabs.iter().map(|t| t.to_cfg()).collect();
+            if self.cfg.tabs != tabs_cfg {
+                self.cfg.tabs = tabs_cfg;
+                self.state_dirty = true;
+            }
+            if self.cfg.active_tab != self.active {
+                self.cfg.active_tab = self.active;
+                self.state_dirty = true;
+            }
+            // Trường đơn cũ giữ khớp tab đang mở để hạ cấp bản cũ không mất lọc.
+            let cur = self.tabs[self.active].to_cfg();
             let c = &mut self.cfg;
-            if c.outcome != self.outcome { c.outcome = self.outcome.clone(); self.state_dirty = true; }
-            if c.leg_id != self.leg_id { c.leg_id = self.leg_id.clone(); self.state_dirty = true; }
-            if c.cache_status != self.cache_status { c.cache_status = self.cache_status.clone(); self.state_dirty = true; }
-            if c.request_type != self.request_type { c.request_type = self.request_type.clone(); self.state_dirty = true; }
-            if c.client_id != self.client_id { c.client_id = self.client_id.clone(); self.state_dirty = true; }
-            if c.error_class != self.error_class { c.error_class = self.error_class.clone(); self.state_dirty = true; }
-            if c.tag_filter != self.tag_filter { c.tag_filter = self.tag_filter.clone(); self.state_dirty = true; }
-            if c.triage != self.triage { c.triage = self.triage; self.state_dirty = true; }
+            c.view_mode = cur.view_mode;
+            c.outcome = cur.outcome;
+            c.leg_id = cur.leg_id;
+            c.cache_status = cur.cache_status;
+            c.request_type = cur.request_type;
+            c.client_id = cur.client_id;
+            c.error_class = cur.error_class;
+            c.tag_filter = cur.tag_filter;
+            c.since_preset = cur.since_preset;
+            c.triage = cur.triage;
             if c.live_on != self.live_on { c.live_on = self.live_on; self.state_dirty = true; }
             if c.mini_mode != self.mini_mode { c.mini_mode = self.mini_mode; self.state_dirty = true; }
         }
@@ -1294,7 +1595,7 @@ impl NhLogsApp {
                 }
             }
         }
-        if self.state_dirty && self.last_state_save.elapsed() >= Duration::from_secs(2) {
+        if self.state_dirty && self.last_state_save.elapsed() >= Duration::from_millis(500) {
             let _ = crate::config::save(&self.cfg);
             self.state_dirty = false;
             self.last_state_save = Instant::now();
@@ -1336,6 +1637,7 @@ impl eframe::App for NhLogsApp {
         // theme: áp 1 lần ở frame đầu (auto/light/dark — SPEC §10/D7)
         if !self.theme_applied {
             self.theme_applied = true;
+            apply_visuals(ctx);
             ctx.set_theme(match self.cfg.theme.as_str() {
                 "light" => egui::ThemePreference::Light,
                 "dark" => egui::ThemePreference::Dark,
@@ -1422,8 +1724,37 @@ impl eframe::App for NhLogsApp {
             self.handle_tray_action(ctx, action);
         }
 
-        // nhận kết quả từ thread nền
+        // nhận kết quả từ thread nền — kết quả mang uid tab: tạm chuyển
+        // active sang tab đó để handler cũ (Deref) áp đúng chỗ, xong
+        // trả active về tab chủ đang xem. Tab đã đóng thì bỏ kết quả.
         while let Ok(msg) = self.rx.try_recv() {
+            let target_uid = match &msg {
+                Msg::Logs { tab, .. }
+                | Msg::Facets { tab, .. }
+                | Msg::Turns { tab, .. }
+                | Msg::TurnChildren { tab, .. }
+                | Msg::Detail { tab, .. }
+                | Msg::Diagnostics { tab, .. }
+                | Msg::Export { tab, .. } => Some(*tab),
+                Msg::TagOp { id, .. } => self
+                    .tabs
+                    .iter()
+                    .find(|t| t.panel.as_ref().map(|p| &p.id) == Some(id))
+                    .map(|t| t.uid),
+                _ => None,
+            };
+            let prev_active = self.active;
+            if let Some(uid) = target_uid {
+                match self.tabs.iter().position(|t| t.uid == uid) {
+                    Some(idx) => {
+                        self.handling_active_tab = idx == prev_active;
+                        self.active = idx;
+                    }
+                    None => continue,
+                }
+            } else {
+                self.handling_active_tab = true;
+            }
             match msg {
                 Msg::Health(Ok(h)) => {
                     self.health = Some(h);
@@ -1486,7 +1817,7 @@ impl eframe::App for NhLogsApp {
                     };
                     self.translations.insert(key, state);
                 }
-                Msg::Logs(Ok(res)) => {
+                Msg::Logs { result: Ok(res), .. } => {
                     self.total = res.total;
                     self.summary = res.summary;
                     // v0.1.13 — toast DỰ PHÒNG theo diff lần tải: đường
@@ -1497,6 +1828,7 @@ impl eframe::App for NhLogsApp {
                     // 2026-12-09 22:30: có req lỗi mà không thấy toast.
                     if self.page == 1 {
                         if self.loaded_once
+                            && self.handling_active_tab
                             && !self.suppress_diff_toast
                             && self.live_on
                             && self.cfg.toast_on_final_error
@@ -1524,37 +1856,51 @@ impl eframe::App for NhLogsApp {
                         self.seen_page_ids =
                             res.items.iter().map(|i| i.request_id.clone()).collect();
                     }
+                    let pairs: Vec<(String, String)> = res
+                        .items
+                        .iter()
+                        .map(|i| (i.client_id.clone(), i.client_label.clone()))
+                        .collect();
+                    self.note_clients(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())));
                     self.items = res.items;
                     if self.selected.map(|s| s >= self.items.len()).unwrap_or(false) {
                         self.selected = None;
                     }
                     self.loading = false;
                     self.loaded_once = true;
+                    self.restore_tab_state();
                 }
-                Msg::Logs(Err(e)) => {
+                Msg::Logs { result: Err(e), .. } => {
                     self.error = Some(e);
                     self.loading = false;
                     self.loaded_once = true;
                 }
-                Msg::Turns(Ok(res)) => {
+                Msg::Turns { result: Ok(res), .. } => {
+                    let pairs: Vec<(String, String)> = res
+                        .items
+                        .iter()
+                        .map(|t| (t.client_id.clone(), t.client_label.clone()))
+                        .collect();
+                    self.note_clients(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())));
                     self.turns_total = res.total;
                     self.turns_summary = res.summary;
                     self.turns = res.items;
                     self.loading = false;
                     self.loaded_once = true;
+                    self.restore_tab_state();
                 }
-                Msg::Turns(Err(e)) => {
+                Msg::Turns { result: Err(e), .. } => {
                     self.error = Some(e);
                     self.loading = false;
                     self.loaded_once = true;
                 }
-                Msg::Facets(Ok(f)) => {
+                Msg::Facets { result: Ok(f), .. } => {
                     self.facets = Some(f);
                 }
-                Msg::Facets(Err(_)) => {
+                Msg::Facets { result: Err(_), .. } => {
                     // facets hỏng không chặn bảng chính — chip tạm mất số đếm
                 }
-                Msg::TurnChildren { key, offset, result } => {
+                Msg::TurnChildren { key, offset, result, .. } => {
                     if let Some(entry) = self.turn_children.get_mut(&key) {
                         entry.loading = false;
                         match result {
@@ -1572,16 +1918,18 @@ impl eframe::App for NhLogsApp {
                         }
                     }
                 }
-                Msg::Detail { id, result } => {
+                Msg::Detail { id, result, .. } => {
                     let matches = self.panel.as_ref().map(|p| p.id == id).unwrap_or(false);
                     if matches {
                         match result {
                             Ok((item, raw)) => {
+                                // diagnostics về trước chi tiết thì dùng luôn
+                                let pending = self.pending_diag.take();
+                                let mut put_back = None;
                                 if let Some(p) = &mut self.panel {
                                     p.detail = Some(item);
                                     p.raw_json = raw;
-                                    // diagnostics về trước chi tiết thì dùng luôn
-                                    if let Some((did, dres)) = self.pending_diag.take() {
+                                    if let Some((did, dres)) = pending {
                                         if did == id {
                                             match dres {
                                                 Ok(d) => p.diag = Some(d),
@@ -1589,20 +1937,24 @@ impl eframe::App for NhLogsApp {
                                             }
                                             p.diag_loading = false;
                                         } else {
-                                            self.pending_diag = Some((did, dres));
+                                            put_back = Some((did, dres));
                                         }
                                     }
+                                }
+                                if put_back.is_some() {
+                                    self.pending_diag = put_back;
                                 }
                             }
                             Err(e) => {
                                 // A4 lỗi → không mở panel, báo lỗi (SPEC §6)
                                 self.panel = None;
+            self.restore_panel_id = String::new();
                                 self.error = Some(format!("Không mở được chi tiết {id}: {e}"));
                             }
                         }
                     }
                 }
-                Msg::Diagnostics { id, result } => {
+                Msg::Diagnostics { id, result, .. } => {
                     let matches = self.panel.as_ref().map(|p| p.id == id).unwrap_or(false);
                     if matches {
                         if let Some(p) = &mut self.panel {
@@ -1637,7 +1989,7 @@ impl eframe::App for NhLogsApp {
                         self.error = Some(format!("Cập nhật tag thất bại: {e}"));
                     }
                 },
-                Msg::Export { format, result } => {
+                Msg::Export { format, result, .. } => {
                     self.exporting = false;
                     match result {
                         Ok(bytes) => self.save_export(&format, &bytes),
@@ -1646,6 +1998,8 @@ impl eframe::App for NhLogsApp {
                 }
                 Msg::Sse(m) => self.handle_sse(m),
             }
+            self.active = prev_active.min(self.tabs.len() - 1);
+            self.handling_active_tab = true;
         }
         // Còn toast sống thì hẹn frame đều để toast tự hết hạn đúng
         // 10s kể cả khi cửa sổ chính đang rảnh (v0.1.13).
@@ -1716,8 +2070,10 @@ impl eframe::App for NhLogsApp {
             return;
         }
         self.render_topbar(ctx);
+        self.render_tabbar(ctx);
         self.render_filters(ctx);
         self.render_pagination(ctx);
+        self.render_detail_panel(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.loading && !self.loaded_once {
                 ui.label("Đang tải…");
@@ -1756,7 +2112,6 @@ impl eframe::App for NhLogsApp {
                 }
             }
         });
-        self.render_detail_panel(ctx);
         self.render_settings(ctx);
         self.update_tray_tooltip();
     }
@@ -1911,8 +2266,7 @@ impl NhLogsApp {
         self.triage = [false; 7];
         // Đặt lại về mặc định Web UI: khoảng 1h (DEFAULT_LOGS_FILTER)
         self.since_preset = "1h".to_string();
-        self.cfg.since_preset = "1h".to_string();
-        let _ = crate::config::save(&self.cfg);
+        self.state_dirty = true;
         self.apply_filter_change();
     }
 
@@ -1921,6 +2275,27 @@ impl NhLogsApp {
     /// chi tiết · ↑/↓ di chuyển chọn. Bỏ qua khi đang gõ trong ô nhập.
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let editing = ctx.memory(|m| m.focused().is_some());
+        let (ctrl_t, ctrl_w, ctrl_tab) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl && i.key_pressed(egui::Key::T),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::W),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Tab),
+            )
+        });
+        if ctrl_t && !editing {
+            self.new_tab();
+            return;
+        }
+        if ctrl_w && !editing {
+            let idx = self.active;
+            self.close_tab(idx);
+            return;
+        }
+        if ctrl_tab && !editing && self.tabs.len() > 1 {
+            let next = (self.active + 1) % self.tabs.len();
+            self.switch_tab(next);
+            return;
+        }
         let (esc, enter, up, down, f5, ctrl_r, ctrl_f, ctrl_e, space, one, two, f9) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
@@ -1939,6 +2314,7 @@ impl NhLogsApp {
         });
         if esc && self.panel.is_some() && !editing {
             self.panel = None;
+            self.restore_panel_id = String::new();
             return;
         }
         if editing {
@@ -2047,7 +2423,7 @@ impl NhLogsApp {
                 // xong bấm nữa không tắt được, chủ phàn nàn 2026-12-09).
                 // selectable_label cho thấy trạng thái đang bật.
                 let only_errors = self.outcome == "final_error";
-                if ui.selectable_label(only_errors, "Chỉ lỗi").clicked() {
+                if pill(ui, "Chỉ lỗi", only_errors, palette::DANGER).clicked() {
                     self.outcome = if only_errors {
                         String::new()
                     } else {
@@ -2135,21 +2511,209 @@ impl NhLogsApp {
         }
     }
 
+    /// Thanh tab (v0.1.22): mỗi tab bộ lọc riêng, tên tự sinh từ bộ
+    /// lọc, bấm đúp đổi tên, × đóng, + sao chép bộ lọc tab hiện tại.
+    fn render_tabbar(&mut self, ctx: &egui::Context) {
+        enum Act {
+            Switch(usize),
+            Close(usize),
+            New,
+            Rename(usize),
+        }
+        let mut act: Option<Act> = None;
+        let known = self.cfg.known_clients.clone();
+        let frame = egui::Frame::none()
+            .fill(if ctx.style().visuals.dark_mode {
+                palette::BG
+            } else {
+                Color32::from_rgb(0xF1, 0xF5, 0xF9)
+            })
+            .inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 6.0, bottom: 0.0 });
+        egui::TopBottomPanel::top("tabbar").frame(frame).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for idx in 0..self.tabs.len() {
+                    let is_active = idx == self.active;
+                    if self.renaming == Some(idx) {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_buf)
+                                .desired_width(190.0)
+                                .hint_text("Tên tab (trống = tự sinh)"),
+                        );
+                        edit.request_focus();
+                        if edit.lost_focus()
+                            || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            self.tabs[idx].custom_name = self.rename_buf.trim().to_string();
+                            self.renaming = None;
+                            self.state_dirty = true;
+                        }
+                        continue;
+                    }
+                    let name = self.tabs[idx].display_name(&known);
+                    let badge = self.tabs[idx].unseen_errors;
+                    let dark = ui.visuals().dark_mode;
+                    let font = egui::FontId::proportional(12.5);
+                    let name_w = ui
+                        .painter()
+                        .layout_no_wrap(name.clone(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    let badge_w = if badge > 0 && !is_active {
+                        14.0 + badge.to_string().len() as f32 * 7.0
+                    } else {
+                        0.0
+                    };
+                    let tab_w = name_w + badge_w + 44.0;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(tab_w, 30.0), egui::Sense::click());
+                    let painter = ui.painter_at(rect);
+                    let (fill, fg) = if is_active {
+                        (
+                            if dark { Color32::from_rgb(0x1B, 0x2A, 0x47) } else { Color32::WHITE },
+                            if dark { palette::TEXT } else { Color32::from_rgb(0x0F, 0x17, 0x2A) },
+                        )
+                    } else if resp.hovered() {
+                        (
+                            if dark { palette::SURFACE } else { Color32::from_rgb(0xE2, 0xE8, 0xF0) },
+                            if dark { palette::TEXT } else { Color32::from_rgb(0x33, 0x41, 0x55) },
+                        )
+                    } else {
+                        (
+                            if dark { palette::SURFACE } else { Color32::from_rgb(0xF1, 0xF5, 0xF9) },
+                            palette::MUTED,
+                        )
+                    };
+                    let rounding = egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 };
+                    painter.rect(
+                        rect,
+                        rounding,
+                        fill,
+                        egui::Stroke::new(1.0, if dark { palette::BORDER } else { Color32::from_rgb(0xCB, 0xD5, 0xE1) }),
+                    );
+                    if is_active {
+                        painter.line_segment(
+                            [
+                                egui::pos2(rect.min.x + 8.0, rect.min.y + 1.0),
+                                egui::pos2(rect.max.x - 8.0, rect.min.y + 1.0),
+                            ],
+                            egui::Stroke::new(2.0, palette::ACCENT),
+                        );
+                    }
+                    painter.text(
+                        egui::pos2(rect.min.x + 12.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &name,
+                        font.clone(),
+                        fg,
+                    );
+                    if badge > 0 && !is_active {
+                        let pill_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.min.x + 16.0 + name_w + badge_w / 2.0, rect.center().y),
+                            egui::vec2(badge_w - 4.0, 16.0),
+                        );
+                        painter.rect_filled(pill_rect, egui::Rounding::same(8.0), palette::DANGER);
+                        painter.text(
+                            pill_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            badge.to_string(),
+                            egui::FontId::proportional(11.0),
+                            Color32::WHITE,
+                        );
+                    }
+                    // Nút × trong tab
+                    let close_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.max.x - 13.0, rect.center().y),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    let close_resp = ui.interact(
+                        close_rect,
+                        egui::Id::new(("tab-close", idx)),
+                        egui::Sense::click(),
+                    );
+                    if close_resp.hovered() {
+                        painter.rect_filled(
+                            close_rect,
+                            egui::Rounding::same(4.0),
+                            if dark { palette::SURFACE_2 } else { Color32::from_rgb(0xE2, 0xE8, 0xF0) },
+                        );
+                    }
+                    painter.text(
+                        close_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        egui::FontId::proportional(13.0),
+                        if close_resp.hovered() { fg } else { palette::MUTED },
+                    );
+                    if close_resp.clicked() {
+                        act = Some(Act::Close(idx));
+                    } else if resp.double_clicked() {
+                        act = Some(Act::Rename(idx));
+                    } else if resp.clicked() && !is_active {
+                        act = Some(Act::Switch(idx));
+                    }
+                }
+                // Nút + viền đứt như mockup
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                let painter = ui.painter_at(rect);
+                let dark = ui.visuals().dark_mode;
+                if resp.hovered() {
+                    painter.rect_filled(
+                        rect,
+                        egui::Rounding::same(8.0),
+                        if dark { palette::SURFACE } else { Color32::from_rgb(0xE2, 0xE8, 0xF0) },
+                    );
+                }
+                let border = if dark { palette::BORDER } else { Color32::from_rgb(0xCB, 0xD5, 0xE1) };
+                let dash = egui::Stroke::new(1.0, border);
+                for (a, b) in [
+                    (rect.left_top(), rect.right_top()),
+                    (rect.right_top(), rect.right_bottom()),
+                    (rect.right_bottom(), rect.left_bottom()),
+                    (rect.left_bottom(), rect.left_top()),
+                ] {
+                    painter.add(egui::Shape::dashed_line(&[a, b], dash, 4.0, 3.0));
+                }
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "+",
+                    egui::FontId::proportional(15.0),
+                    palette::MUTED,
+                );
+                if resp.clicked() {
+                    act = Some(Act::New);
+                }
+                resp.on_hover_text("Tab mới, sao chép bộ lọc tab hiện tại (Ctrl+T)");
+            });
+        });
+        match act {
+            Some(Act::Switch(idx)) => self.switch_tab(idx),
+            Some(Act::Close(idx)) => self.close_tab(idx),
+            Some(Act::New) => self.new_tab(),
+            Some(Act::Rename(idx)) => {
+                self.rename_buf = self.tabs[idx].display_name(&known);
+                self.renaming = Some(idx);
+            }
+            None => {}
+        }
+    }
+
     fn render_filters(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("filters").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 // chuyển chế độ (SPEC §5): [Theo Request | Theo Lượt]
-                ui.selectable_value(&mut self.mode, ViewMode::Requests, "Theo Request");
-                if ui.selectable_value(&mut self.mode, ViewMode::Turns, "Theo Lượt").changed() {
-                    // selectable_value đã gán; đồng bộ qua set_mode logic bên dưới
+                if pill(ui, "Theo Request", self.mode == ViewMode::Requests, palette::ACCENT).clicked()
+                    && self.mode != ViewMode::Requests
+                {
+                    self.set_mode(ViewMode::Requests);
                 }
-                // đồng bộ mode -> cfg + reload khi đổi
-                let want = self.mode;
-                if (want == ViewMode::Turns) != (self.cfg.view_mode == "turns") {
-                    self.set_mode(want);
+                if pill(ui, "Theo Lượt", self.mode == ViewMode::Turns, palette::ACCENT).clicked()
+                    && self.mode != ViewMode::Turns
+                {
+                    self.set_mode(ViewMode::Turns);
                 }
-                ui.separator();
-                ui.label("Tìm:");
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.q)
                         .id(egui::Id::new("search_box"))
@@ -2162,25 +2726,32 @@ impl NhLogsApp {
                 if ui.button("Lọc").clicked() {
                     self.apply_filter_change();
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.render_col_menu(ui);
+                });
             });
-            // Hàng preset khoảng — segmented như Web UI (1H mặc định)
-            ui.horizontal(|ui| {
-                ui.label("Khoảng:");
+            // Hàng preset khoảng + kết quả gộp một hàng như mockup;
+            // chip Lỗi cuối chọn = đỏ, còn lại xanh.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Khoảng:").color(ui.visuals().weak_text_color()));
                 for (label, value, _) in SINCE_PRESETS {
                     let selected = self.since_preset == value;
-                    if ui.selectable_label(selected, label).clicked() && !selected {
+                    if pill(ui, label, selected, palette::ACCENT).clicked() && !selected {
                         self.since_preset = value.to_string();
-                        self.cfg.since_preset = self.since_preset.clone();
-                        let _ = crate::config::save(&self.cfg);
+                        self.state_dirty = true;
                         self.apply_filter_change();
                     }
                 }
-            });
-            ui.horizontal(|ui| {
+                ui.separator();
                 for (label, value) in OUTCOMES {
                     let selected = self.outcome == value;
                     let text = self.outcome_chip_label(label, value);
-                    if ui.selectable_label(selected, text).clicked() && !selected {
+                    let accent = if value == "final_error" {
+                        palette::DANGER
+                    } else {
+                        palette::ACCENT
+                    };
+                    if pill(ui, &text, selected, accent).clicked() && !selected {
                         self.outcome = value.to_string();
                         self.apply_filter_change();
                     }
@@ -2192,7 +2763,7 @@ impl NhLogsApp {
                     let mut toggled: Option<usize> = None;
                     for idx in 0..TRIAGE_CHIPS.len() {
                         let text = self.triage_chip_label(idx);
-                        if ui.selectable_label(self.triage[idx], text).clicked() {
+                        if pill(ui, &text, self.triage[idx], palette::ACCENT).clicked() {
                             toggled = Some(idx);
                         }
                     }
@@ -2234,7 +2805,37 @@ impl NhLogsApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Client:");
-                    ui.add(egui::TextEdit::singleline(&mut self.client_id).desired_width(110.0).hint_text("client_id"));
+                    // Dropdown theo TÊN hiển thị (v0.1.22) — bản cũ bắt
+                    // gõ client_id nội bộ mà bảng chỉ hiện tên, chủ
+                    // không có cách nào biết mã đó.
+                    let known_clients = self.cfg.known_clients.clone();
+                    let client_label = if self.client_id.is_empty() {
+                        "— Tất cả —".to_string()
+                    } else {
+                        known_clients
+                            .iter()
+                            .find(|(id, _)| id == &self.client_id)
+                            .map(|(_, l)| l.clone())
+                            .unwrap_or_else(|| self.client_id.clone())
+                    };
+                    egui::ComboBox::from_id_salt("client_filter")
+                        .selected_text(client_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut self.client_id, String::new(), "— Tất cả —")
+                                .changed()
+                            {
+                                self.apply_filter_change();
+                            }
+                            for (id, label) in &known_clients {
+                                if ui
+                                    .selectable_value(&mut self.client_id, id.clone(), label.as_str())
+                                    .changed()
+                                {
+                                    self.apply_filter_change();
+                                }
+                            }
+                        });
                     ui.label("Lớp lỗi:");
                     egui::ComboBox::from_id_salt("error_class")
                         .selected_text(if self.error_class.is_empty() { "— Tất cả —".to_string() } else { self.error_class.clone() })
@@ -2390,7 +2991,8 @@ impl NhLogsApp {
                 ConnState::Lost => "Mất kết nối",
             }
         };
-        let text = format!("NH Logs — {} · {} lỗi chưa xem", live_txt, self.unseen_errors);
+        let unseen: i64 = self.tabs.iter().map(|t| t.unseen_errors).sum();
+        let text = format!("NH Logs — {} · {} lỗi chưa xem", live_txt, unseen);
         if text != self.tray_tooltip_cache {
             if let Some(tray) = &mut self.tray {
                 tray.set_tooltip(&text);
@@ -2400,7 +3002,319 @@ impl NhLogsApp {
     }
 }
 
+/// Định nghĩa một cột bảng (v0.1.22): hiện/ẩn qua menu ☰ Cột, kéo
+/// mép tiêu đề để chỉnh độ rộng; cột flex hấp thụ phần thừa trừ khi
+/// chủ đã kéo nó thành độ rộng cố định.
+struct ColDef {
+    id: &'static str,
+    label: &'static str,
+    default_w: f32,
+    flex: bool,
+    right: bool,
+    default_visible: bool,
+}
+
+const fn col(id: &'static str, label: &'static str, w: f32) -> ColDef {
+    ColDef { id, label, default_w: w, flex: false, right: false, default_visible: true }
+}
+const fn col_r(id: &'static str, label: &'static str, w: f32) -> ColDef {
+    ColDef { id, label, default_w: w, flex: false, right: true, default_visible: true }
+}
+const fn col_flex(id: &'static str, label: &'static str, w: f32) -> ColDef {
+    ColDef { id, label, default_w: w, flex: true, right: false, default_visible: true }
+}
+const fn col_hidden(id: &'static str, label: &'static str, w: f32) -> ColDef {
+    ColDef { id, label, default_w: w, flex: false, right: false, default_visible: false }
+}
+
+const REQ_COLS: &[ColDef] = &[
+    col("time", "Thời gian", 130.0),
+    col("kind", "Loại", 104.0),
+    col("client", "Client", 118.0),
+    col("model", "Model", 150.0),
+    col("proto", "Giao thức", 86.0),
+    col_flex("path", "Đường đi / Nguồn lỗi", 190.0),
+    col("session", "Session", 130.0),
+    col_hidden("turn", "Turn", 150.0),
+    col_r("tokens", "Tokens / Cache", 260.0),
+    col_r("latency", "Độ trễ", 66.0),
+    col_r("cost", "Chi phí", 66.0),
+    col("tags", "Tags", 84.0),
+];
+
+const TURN_COLS: &[ColDef] = &[
+    col("toggle", "", 64.0),
+    col("time", "Thời gian", 118.0),
+    col("client", "Client", 118.0),
+    col_flex("turn_session", "Turn / Session", 200.0),
+    col_hidden("session", "Session", 150.0),
+    col_hidden("turn", "Turn", 150.0),
+    col("requests", "Request", 76.0),
+    col("kind", "Loại", 104.0),
+    col("proto", "Giao thức", 86.0),
+    col_r("tokens", "Tokens / Cache", 260.0),
+    col_r("cost", "Chi phí", 66.0),
+    col_r("latency", "Độ trễ", 66.0),
+    col("error", "Nguồn lỗi", 210.0),
+    col("tags", "Tags", 84.0),
+];
+
+/// Gộp trạng thái cột đã nhớ với định nghĩa: cột mới xuất hiện theo
+/// mặc định, cột lạ trong config bị bỏ.
+fn merged_col_cfg(
+    defs: &[ColDef],
+    saved: &[crate::config::ColCfg],
+) -> Vec<crate::config::ColCfg> {
+    defs.iter()
+        .map(|d| {
+            saved
+                .iter()
+                .find(|c| c.id == d.id)
+                .cloned()
+                .unwrap_or(crate::config::ColCfg {
+                    id: d.id.to_string(),
+                    visible: d.default_visible,
+                    width: None,
+                })
+        })
+        .collect()
+}
+
+/// Cột đang hiện + độ rộng thực tế theo chiều ngang khả dụng.
+fn resolve_cols(
+    defs: &'static [ColDef],
+    saved: &[crate::config::ColCfg],
+    avail: f32,
+) -> Vec<(&'static ColDef, f32)> {
+    let cfg = merged_col_cfg(defs, saved);
+    let mut out: Vec<(&'static ColDef, f32)> = Vec::new();
+    let mut fixed_sum = 0.0f32;
+    let mut flex_idx: Option<usize> = None;
+    for (d, c) in defs.iter().zip(cfg.iter()) {
+        if !c.visible {
+            continue;
+        }
+        match c.width {
+            Some(w) => {
+                fixed_sum += w;
+                out.push((d, w));
+            }
+            None if d.flex => {
+                flex_idx = Some(out.len());
+                out.push((d, d.default_w));
+            }
+            None => {
+                fixed_sum += d.default_w;
+                out.push((d, d.default_w));
+            }
+        }
+    }
+    if let Some(i) = flex_idx {
+        let min_w = out[i].0.default_w;
+        out[i].1 = (avail - fixed_sum).max(min_w);
+    }
+    out
+}
+
+/// Áp sự kiện kéo mép cột: (id, độ rộng mới) hoặc reset về mặc định.
+fn apply_col_resize(
+    saved: &mut Vec<crate::config::ColCfg>,
+    defs: &[ColDef],
+    events: Vec<(&'static str, Option<f32>)>,
+) -> bool {
+    if events.is_empty() {
+        return false;
+    }
+    let mut merged = merged_col_cfg(defs, saved);
+    for (id, w) in events {
+        if let Some(c) = merged.iter_mut().find(|c| c.id == id) {
+            c.width = w.map(|v| v.clamp(40.0, 700.0));
+        }
+    }
+    *saved = merged;
+    true
+}
+
+/// Vẽ tay các tay nắm kéo mép phải tiêu đề cột + ghi sự kiện kéo/reset.
+/// Gọi trong ScrollArea sau khi sơn header; sự kiện áp sau closure.
+fn header_resize_handles(
+    ui: &mut egui::Ui,
+    area_min_x: f32,
+    head_top: f32,
+    head_h: f32,
+    cols: &[(&'static ColDef, f32)],
+    xs: &[f32],
+    events: &mut Vec<(&'static str, Option<f32>)>,
+) {
+    for (i, (d, w)) in cols.iter().enumerate() {
+        let edge_x = area_min_x + xs[i] + w;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(edge_x - 3.0, head_top),
+            egui::vec2(7.0, head_h),
+        );
+        let resp = ui.interact(
+            rect,
+            egui::Id::new(("col-resize", d.id, head_top as i32)),
+            egui::Sense::click_and_drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(edge_x, head_top),
+                    egui::pos2(edge_x, head_top + head_h),
+                ],
+                egui::Stroke::new(2.0, Color32::from_rgb(0x3B, 0x82, 0xF6)),
+            );
+        }
+        if resp.double_clicked() {
+            events.push((d.id, None));
+        } else if resp.dragged() {
+            let delta = resp.drag_delta().x;
+            if delta != 0.0 {
+                events.push((d.id, Some(w + delta)));
+            }
+        }
+    }
+}
+
+/// Bảng màu theo mockup đã duyệt (2026-12-15): nền navy sâu, bề mặt
+/// thẻ sáng hơn một bậc, viền slate mờ, điểm nhấn xanh dương, đỏ cho
+/// lỗi cuối. Áp cho cả hai theme qua Visuals để mọi widget egui
+/// (nút, ô nhập, menu, checkbox) cùng một ngôn ngữ hình ảnh.
+mod palette {
+    use super::Color32;
+    pub const BG: Color32 = Color32::from_rgb(0x0B, 0x12, 0x20);
+    pub const SURFACE: Color32 = Color32::from_rgb(0x11, 0x1C, 0x33);
+    pub const SURFACE_2: Color32 = Color32::from_rgb(0x16, 0x23, 0x3D);
+    pub const BORDER: Color32 = Color32::from_rgb(0x1E, 0x29, 0x3B);
+    pub const TEXT: Color32 = Color32::from_rgb(0xE2, 0xE8, 0xF0);
+    pub const MUTED: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
+    pub const ACCENT: Color32 = Color32::from_rgb(0x25, 0x63, 0xEB);
+    pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x1D, 0x4E, 0xD8);
+    pub const DANGER: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
+    pub const OK: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
+}
+
+fn apply_visuals(ctx: &egui::Context) {
+    use palette::*;
+    for (theme, mut v) in [
+        (egui::Theme::Dark, egui::Visuals::dark()),
+        (egui::Theme::Light, egui::Visuals::light()),
+    ] {
+        if theme == egui::Theme::Dark {
+            v.panel_fill = BG;
+            v.window_fill = SURFACE;
+            v.faint_bg_color = SURFACE;
+            v.extreme_bg_color = Color32::from_rgb(0x07, 0x0D, 0x18);
+            v.code_bg_color = SURFACE;
+            v.override_text_color = Some(TEXT);
+            v.hyperlink_color = Color32::from_rgb(0x60, 0xA5, 0xFA);
+            v.selection.bg_fill = ACCENT_SOFT;
+            v.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+            v.widgets.noninteractive.bg_fill = SURFACE;
+            v.widgets.noninteractive.weak_bg_fill = SURFACE;
+            v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+            v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, MUTED);
+            v.widgets.inactive.bg_fill = SURFACE_2;
+            v.widgets.inactive.weak_bg_fill = SURFACE_2;
+            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+            v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+            v.widgets.hovered.bg_fill = Color32::from_rgb(0x1E, 0x2E, 0x4D);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x1E, 0x2E, 0x4D);
+            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(0x33, 0x4A, 0x6B));
+            v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, Color32::WHITE);
+            v.widgets.active.bg_fill = ACCENT;
+            v.widgets.active.weak_bg_fill = ACCENT;
+            v.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+            v.widgets.active.fg_stroke = egui::Stroke::new(1.0, Color32::WHITE);
+            v.widgets.open.bg_fill = SURFACE_2;
+            v.widgets.open.weak_bg_fill = SURFACE_2;
+            v.widgets.open.bg_stroke = egui::Stroke::new(1.0, BORDER);
+            v.widgets.open.fg_stroke = egui::Stroke::new(1.0, TEXT);
+        }
+        let r = egui::Rounding::same(7.0);
+        v.widgets.noninteractive.rounding = r;
+        v.widgets.inactive.rounding = r;
+        v.widgets.hovered.rounding = r;
+        v.widgets.active.rounding = r;
+        v.widgets.open.rounding = r;
+        v.window_rounding = egui::Rounding::same(10.0);
+        v.menu_rounding = egui::Rounding::same(10.0);
+        ctx.set_visuals_of(theme, v);
+    }
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        style.spacing.interact_size.y = 24.0;
+    });
+}
+
+/// Chip dạng viên thuốc như mockup: chọn = nền nhấn đặc chữ trắng,
+/// chưa chọn = bề mặt thẻ viền mờ chữ dịu; hover sáng lên một bậc.
+fn pill(ui: &mut egui::Ui, label: &str, selected: bool, accent: Color32) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let font = egui::FontId::proportional(12.5);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        font.clone(),
+        Color32::WHITE,
+    );
+    let size = egui::vec2(galley.size().x + 20.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    let (fill, fg, stroke) = if selected {
+        (accent, Color32::WHITE, accent)
+    } else if dark {
+        (
+            if resp.hovered() { palette::SURFACE_2 } else { palette::SURFACE },
+            palette::MUTED,
+            palette::BORDER,
+        )
+    } else {
+        (
+            if resp.hovered() { Color32::from_rgb(0xE2, 0xE8, 0xF0) } else { Color32::WHITE },
+            Color32::from_rgb(0x47, 0x55, 0x69),
+            Color32::from_rgb(0xCB, 0xD5, 0xE1),
+        )
+    };
+    painter.rect(rect, egui::Rounding::same(7.0), fill, egui::Stroke::new(1.0, stroke));
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    resp
+}
+
 impl NhLogsApp {
+    /// Menu Cột: đánh dấu hiện/ẩn từng cột của chế độ đang xem.
+    fn render_col_menu(&mut self, ui: &mut egui::Ui) {
+        let (defs, saved) = match self.mode {
+            ViewMode::Requests => (REQ_COLS, &mut self.cfg.req_cols),
+            ViewMode::Turns => (TURN_COLS, &mut self.cfg.turn_cols),
+        };
+        let mut merged = merged_col_cfg(defs, saved);
+        let mut changed = false;
+        ui.menu_button("Cột", |ui| {
+            ui.label(RichText::new("Hiện / ẩn cột").strong());
+            for (d, c) in defs.iter().zip(merged.iter_mut()) {
+                if d.label.is_empty() {
+                    continue;
+                }
+                if ui.checkbox(&mut c.visible, d.label).changed() {
+                    changed = true;
+                }
+            }
+            ui.separator();
+            ui.label(
+                RichText::new("Kéo mép tiêu đề cột để chỉnh rộng · bấm đúp mép về mặc định")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        });
+        if changed {
+            *saved = merged;
+            self.state_dirty = true;
+        }
+    }
+
     fn render_table(&mut self, ui: &mut egui::Ui) {
         // v0.1.8 — bảng VẼ TAY bằng painter trên lưới tọa độ CỐ ĐỊNH:
         // header và mọi hàng dùng CHUNG một mảng độ lệch cột (xs) tính
@@ -2410,18 +3324,10 @@ impl NhLogsApp {
         // Cột Đường đi chia 2 vùng cố định: [chữ ...][badge lỗi/drift]
         // — badge lỗi thành một cột con thẳng hàng ở mọi hàng.
         let avail = ui.available_width();
-        // [thời gian, loại, client, model, giao thức, tokens, độ trễ, chi phí, tags]
-        // v0.1.9: cột Giao thức nới 62 -> 86 (badge "RESP→OAI" bị clip ở
-        // bản cũ — chủ khoanh đỏ), Model/Tokens nới theo cỡ chữ 12 mới;
-        // phần nới lấy từ cột Đường đi flex nên tổng không đổi.
-        let fixed = [130.0f32, 104.0, 118.0, 172.0, 86.0, 292.0, 66.0, 66.0, 84.0];
-        let fixed_sum: f32 = fixed.iter().sum();
-        let path_w = (avail - fixed_sum).max(190.0);
-        let widths = [
-            fixed[0], fixed[1], fixed[2], fixed[3], fixed[4], path_w, fixed[5], fixed[6], fixed[7],
-            fixed[8],
-        ];
-        let headers = ["Thời gian", "Loại", "Client", "Model", "Giao thức", "Đường đi / Nguồn lỗi", "Tokens / Cache", "Độ trễ", "Chi phí", "Tags"];
+        // v0.1.22: cột hiện/ẩn + độ rộng kéo được (REQ_COLS); cột
+        // Đường đi flex hấp thụ phần thừa trừ khi chủ đã kéo cố định.
+        let cols = resolve_cols(REQ_COLS, &self.cfg.req_cols, avail);
+        let widths: Vec<f32> = cols.iter().map(|(_, w)| *w).collect();
         const ROW_H: f32 = 25.0;
         const HEADER_H: f32 = 22.0;
         const PAD: f32 = 6.0;
@@ -2429,10 +3335,11 @@ impl NhLogsApp {
         // ("Client ngắt (499)") + badge drift ("⚠ Wire (n)") + khoảng hở.
         const BADGE_ZONE: f32 = 232.0;
         let total_w: f32 = widths.iter().sum::<f32>().max(avail);
-        let mut xs = [0.0f32; 11];
-        for i in 0..10 {
+        let mut xs = vec![0.0f32; widths.len() + 1];
+        for i in 0..widths.len() {
             xs[i + 1] = xs[i] + widths[i];
         }
+        let mut resize_events: Vec<(&'static str, Option<f32>)> = Vec::new();
         let dark = ui.visuals().dark_mode;
         let text_color = ui.visuals().text_color();
         let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
@@ -2466,17 +3373,24 @@ impl NhLogsApp {
                     egui::vec2(widths[i], row.height()),
                 )
             };
+            let cell_of_id = |row: &egui::Rect, id: &str| -> Option<egui::Rect> {
+                cols.iter()
+                    .position(|(d, _)| d.id == id)
+                    .map(|i| cell_of(row, i))
+            };
             // ---- Header (cùng xs với mọi hàng; mini thì bỏ hẳn) ----
             if !self.mini_mode {
                 let head_row = egui::Rect::from_min_size(area.min, egui::vec2(total_w, HEADER_H));
-                for (i, h) in headers.iter().enumerate() {
+                for (i, (d, _)) in cols.iter().enumerate() {
                     let cell = cell_of(&head_row, i);
-                    if matches!(i, 6 | 7 | 8) {
-                        painter.text(right(&cell), egui::Align2::RIGHT_CENTER, *h, font_head.clone(), text_color);
+                    let cp = painter.with_clip_rect(cell);
+                    if d.right {
+                        cp.text(right(&cell), egui::Align2::RIGHT_CENTER, d.label, font_head.clone(), text_color);
                     } else {
-                        painter.text(left(&cell), egui::Align2::LEFT_CENTER, *h, font_head.clone(), text_color);
+                        cp.text(left(&cell), egui::Align2::LEFT_CENTER, d.label, font_head.clone(), text_color);
                     }
                 }
+                header_resize_handles(ui, area.min.x, area.min.y, HEADER_H, &cols, &xs, &mut resize_events);
                 let sep_y = area.min.y + HEADER_H + 0.5;
                 painter.line_segment(
                     [egui::pos2(area.min.x, sep_y), egui::pos2(area.min.x + total_w, sep_y)],
@@ -2513,19 +3427,19 @@ impl NhLogsApp {
                 let cy = row.center().y;
                 // 1. Thời gian
                 {
-                    let cell = cell_of(&row, 0);
+                    let cell = match cell_of_id(&row, "time") { Some(c) => c, None => egui::Rect::NOTHING };
                     painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, format::format_time_line(item.timestamp), font_mono.clone(), text_color);
                 }
                 // 2. Loại (badge)
                 {
-                    let cell = cell_of(&row, 1);
+                    let cell = match cell_of_id(&row, "kind") { Some(c) => c, None => egui::Rect::NOTHING };
                     let v = badge::chain_variant(&item.request_type);
                     let (bg, fg) = chain_colors(v, dark);
                     badge_paint_at(&painter.with_clip_rect(cell), ui, egui::pos2(cell.min.x + PAD, cy), badge::chain_label(&item.request_type), bg, fg);
                 }
                 // 3. Client (badge)
                 {
-                    let cell = cell_of(&row, 2);
+                    let cell = match cell_of_id(&row, "client") { Some(c) => c, None => egui::Rect::NOTHING };
                     let full: &str = if item.client_label.is_empty() { &item.client_id } else { &item.client_label };
                     let short = format::truncate_middle(full, 16, 7, 5);
                     let (bg, fg) = variant_colors(BadgeVariant::Info, dark);
@@ -2534,15 +3448,15 @@ impl NhLogsApp {
                 }
                 // 4. Model
                 {
-                    let cell = cell_of(&row, 3);
+                    let cell = match cell_of_id(&row, "model") { Some(c) => c, None => egui::Rect::NOTHING };
                     let m: &str = if item.model_id.is_empty() { "—" } else { &item.model_id };
-                    let shown = elide_to_width(ui, m, font_mono_s.clone(), widths[3] - PAD * 2.0);
+                    let shown = elide_to_width(ui, m, font_mono_s.clone(), cell.width() - PAD * 2.0);
                     painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, shown, font_mono_s.clone(), text_color);
                     tip_check(cell, item.model_id.clone(), &mut tooltip);
                 }
                 // 5. Giao thức (badge)
                 {
-                    let cell = cell_of(&row, 4);
+                    let cell = match cell_of_id(&row, "proto") { Some(c) => c, None => egui::Rect::NOTHING };
                     match proto_badge_label(item) {
                         Some(l) => {
                             let bridged = l.contains('→') && !l.ends_with("→—");
@@ -2556,7 +3470,7 @@ impl NhLogsApp {
                 }
                 // 6. Đường đi / Nguồn lỗi: [chữ ...][badge cố định]
                 {
-                    let cell = cell_of(&row, 5);
+                    let cell = match cell_of_id(&row, "path") { Some(c) => c, None => egui::Rect::NOTHING };
                     let cp = painter.with_clip_rect(cell);
                     let hops = badge::parse_hops(&item.path_summary, is_final_error);
                     let mut path_text = badge::path_display(&hops);
@@ -2578,9 +3492,9 @@ impl NhLogsApp {
                     // gửi 2026-12-09 21:00).
                     let has_badge = err_badge.is_some() || drift_label.is_some();
                     let text_zone = if has_badge {
-                        (widths[5] - PAD * 2.0 - BADGE_ZONE).max(50.0)
+                        (cell.width() - PAD * 2.0 - BADGE_ZONE).max(50.0)
                     } else {
-                        (widths[5] - PAD * 2.0).max(50.0)
+                        (cell.width() - PAD * 2.0).max(50.0)
                     };
                     let shown = elide_to_width(ui, &path_text, font_cell.clone(), text_zone);
                     let color = if is_final_error {
@@ -2605,25 +3519,43 @@ impl NhLogsApp {
                     };
                     tip_check(cell, tip, &mut tooltip);
                 }
+                // 6b. Session (v0.1.22 — chủ báo thiếu cột session id)
+                {
+                    let cell = match cell_of_id(&row, "session") { Some(c) => c, None => egui::Rect::NOTHING };
+                    if cell.width() > 0.0 {
+                        let shown = elide_to_width(ui, &item.session_id, font_mono_s.clone(), cell.width() - PAD * 2.0);
+                        painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, shown, font_mono_s.clone(), text_color);
+                        tip_check(cell, item.session_id.clone(), &mut tooltip);
+                    }
+                }
+                // 6c. Turn (mặc định ẩn)
+                {
+                    let cell = match cell_of_id(&row, "turn") { Some(c) => c, None => egui::Rect::NOTHING };
+                    if cell.width() > 0.0 {
+                        let shown = elide_to_width(ui, &item.turn_id, font_mono_s.clone(), cell.width() - PAD * 2.0);
+                        painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, shown, font_mono_s.clone(), text_color);
+                        tip_check(cell, item.turn_id.clone(), &mut tooltip);
+                    }
+                }
                 // 7. Tokens / Cache — căn phải
                 {
-                    let cell = cell_of(&row, 6);
+                    let cell = match cell_of_id(&row, "tokens") { Some(c) => c, None => egui::Rect::NOTHING };
                     painter.with_clip_rect(cell).text(right(&cell), egui::Align2::RIGHT_CENTER, format::token_breakdown_text(item), font_small.clone(), text_color);
                     tip_check(cell, format!("Input: {} · Output: {} · Cache: {}", format::format_number(item.input_tokens), format::format_number(item.output_tokens), format::format_number(item.cached_tokens)), &mut tooltip);
                 }
                 // 8. Độ trễ — căn phải
                 {
-                    let cell = cell_of(&row, 7);
+                    let cell = match cell_of_id(&row, "latency") { Some(c) => c, None => egui::Rect::NOTHING };
                     painter.with_clip_rect(cell).text(right(&cell), egui::Align2::RIGHT_CENTER, format::format_duration_ms(item.latency_ms), font_small.clone(), text_color);
                 }
                 // 9. Chi phí — căn phải
                 {
-                    let cell = cell_of(&row, 8);
+                    let cell = match cell_of_id(&row, "cost") { Some(c) => c, None => egui::Rect::NOTHING };
                     painter.with_clip_rect(cell).text(right(&cell), egui::Align2::RIGHT_CENTER, format::format_vnd(item.cost_vnd), font_small.clone(), text_color);
                 }
                 // 10. Tags (badge nối tiếp, clip ở mép ô)
                 {
-                    let cell = cell_of(&row, 9);
+                    let cell = match cell_of_id(&row, "tags") { Some(c) => c, None => egui::Rect::NOTHING };
                     let cp = painter.with_clip_rect(cell);
                     let mut tx = cell.min.x + PAD;
                     for t in &item.tags {
@@ -2649,6 +3581,9 @@ impl NhLogsApp {
                 paint_table_tooltip(ui, &tip, pointer_pos, text_color);
             }
         });
+        if apply_col_resize(&mut self.cfg.req_cols, REQ_COLS, resize_events) {
+            self.state_dirty = true;
+        }
         // Cờ reveal chỉ sống đúng một frame render (v0.1.14).
         self.reveal_selected = false;
         if let Some(idx) = clicked.filter(|_| !self.mini_mode) {
@@ -2675,24 +3610,18 @@ impl NhLogsApp {
         let text_color = ui.visuals().text_color();
         let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
         let avail = ui.available_width();
-        // [nút, thời gian, client, request, loại, giao thức, tokens,
-        //  chi phí, độ trễ, nguồn lỗi/wire, tags]; cột Turn co giãn.
-        let fixed = [64.0f32, 118.0, 118.0, 76.0, 104.0, 86.0, 260.0, 66.0, 66.0, 210.0, 84.0];
-        let fixed_sum: f32 = fixed.iter().sum();
-        let turn_w = (avail - fixed_sum).max(200.0);
-        let widths = [
-            fixed[0], fixed[1], fixed[2], turn_w, fixed[3], fixed[4], fixed[5], fixed[6],
-            fixed[7], fixed[8], fixed[9], fixed[10],
-        ];
-        let headers = ["", "Thời gian", "Client", "Turn / Session", "Request", "Loại", "Giao thức", "Tokens / Cache", "Chi phí", "Độ trễ", "Nguồn lỗi", "Tags"];
+        // v0.1.22: cột hiện/ẩn + độ rộng kéo được (TURN_COLS).
+        let cols = resolve_cols(TURN_COLS, &self.cfg.turn_cols, avail);
+        let widths: Vec<f32> = cols.iter().map(|(_, w)| *w).collect();
         const ROW_H: f32 = 25.0;
         const HEADER_H: f32 = 22.0;
         const PAD: f32 = 6.0;
         let total_w: f32 = widths.iter().sum::<f32>().max(avail);
-        let mut xs = [0.0f32; 13];
-        for i in 0..12 {
+        let mut xs = vec![0.0f32; widths.len() + 1];
+        for i in 0..widths.len() {
             xs[i + 1] = xs[i] + widths[i];
         }
+        let mut resize_events: Vec<(&'static str, Option<f32>)> = Vec::new();
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let font = egui::FontId::proportional(12.0);
@@ -2704,32 +3633,34 @@ impl NhLogsApp {
                 let (area, _) = ui.allocate_exact_size(egui::vec2(total_w, HEADER_H + 1.0), egui::Sense::hover());
                 let painter = ui.painter_at(area);
                 let head_row = egui::Rect::from_min_size(area.min, egui::vec2(total_w, HEADER_H));
-                for (i, h) in headers.iter().enumerate() {
-                    if h.is_empty() {
+                for (i, (d, _)) in cols.iter().enumerate() {
+                    if d.label.is_empty() {
                         continue;
                     }
                     let cell = egui::Rect::from_min_size(
                         egui::pos2(area.min.x + xs[i], head_row.min.y),
                         egui::vec2(widths[i], HEADER_H),
                     );
-                    if matches!(i, 7 | 8 | 9) {
-                        painter.text(
+                    let cp = painter.with_clip_rect(cell);
+                    if d.right {
+                        cp.text(
                             egui::pos2(cell.max.x - PAD, cell.center().y),
                             egui::Align2::RIGHT_CENTER,
-                            *h,
+                            d.label,
                             font.clone(),
                             text_color,
                         );
                     } else {
-                        painter.text(
+                        cp.text(
                             egui::pos2(cell.min.x + PAD, cell.center().y),
                             egui::Align2::LEFT_CENTER,
-                            *h,
+                            d.label,
                             font.clone(),
                             text_color,
                         );
                     }
                 }
+                header_resize_handles(ui, area.min.x, area.min.y, HEADER_H, &cols, &xs, &mut resize_events);
                 let sep_y = area.min.y + HEADER_H + 0.5;
                 painter.line_segment(
                     [egui::pos2(area.min.x, sep_y), egui::pos2(area.min.x + total_w, sep_y)],
@@ -2759,6 +3690,12 @@ impl NhLogsApp {
                         egui::vec2(widths[i], ROW_H),
                     )
                 };
+                let cell_of_id = |id: &str| -> egui::Rect {
+                    cols.iter()
+                        .position(|(d, _)| d.id == id)
+                        .map(|i| cell_of(i))
+                        .unwrap_or(egui::Rect::NOTHING)
+                };
                 let mut tip_check = |cell: egui::Rect, text: String, tooltip: &mut Option<String>| {
                     if tooltip.is_none() {
                         if let Some(p) = pointer_pos {
@@ -2770,10 +3707,10 @@ impl NhLogsApp {
                 };
                 // 0. Nút mở/thu gọn (vẽ tay, interact riêng)
                 {
-                    let cell = cell_of(0);
+                    let cell = cell_of_id("toggle");
                     let btn = egui::Rect::from_min_size(
                         egui::pos2(cell.min.x + PAD, cy - 9.0),
-                        egui::vec2(widths[0] - PAD * 2.0, 18.0),
+                        egui::vec2(cell.width() - PAD * 2.0, 18.0),
                     );
                     let resp = ui.interact(btn, egui::Id::new(("turn-toggle", idx)), egui::Sense::click());
                     let bg = if resp.hovered() {
@@ -2795,7 +3732,7 @@ impl NhLogsApp {
                 }
                 // 1. Thời gian
                 {
-                    let cell = cell_of(1);
+                    let cell = cell_of_id("time");
                     painter.with_clip_rect(cell).text(
                         egui::pos2(cell.min.x + PAD, cy),
                         egui::Align2::LEFT_CENTER,
@@ -2806,7 +3743,7 @@ impl NhLogsApp {
                 }
                 // 2. Client (badge)
                 {
-                    let cell = cell_of(2);
+                    let cell = cell_of_id("client");
                     let full: &str = if turn.client_label.is_empty() { &turn.client_id } else { &turn.client_label };
                     let short = format::truncate_middle(full, 16, 7, 5);
                     let (bg, fg) = variant_colors(BadgeVariant::Info, dark);
@@ -2815,13 +3752,13 @@ impl NhLogsApp {
                 }
                 // 3. Turn / Session (cắt theo pixel, tooltip đầy đủ)
                 {
-                    let cell = cell_of(3);
+                    let cell = cell_of_id("turn_session");
                     let text = format!(
                         "{} · session {}",
                         format::truncate_middle(&turn.turn_id, 18, 10, 6),
                         format::truncate_middle(&turn.session_id, 16, 7, 5)
                     );
-                    let shown = elide_to_width(ui, &text, font_mono.clone(), widths[3] - PAD * 2.0);
+                    let shown = elide_to_width(ui, &text, font_mono.clone(), cell.width() - PAD * 2.0);
                     painter.with_clip_rect(cell).text(
                         egui::pos2(cell.min.x + PAD, cy),
                         egui::Align2::LEFT_CENTER,
@@ -2831,9 +3768,24 @@ impl NhLogsApp {
                     );
                     tip_check(cell, format!("turn {} · session {}", turn.turn_id, turn.session_id), &mut tooltip);
                 }
+                // 3b. Session / Turn riêng (mặc định ẩn)
+                {
+                    let cell = cell_of_id("session");
+                    if cell.width() > 0.0 {
+                        let shown = elide_to_width(ui, &turn.session_id, font_mono.clone(), cell.width() - PAD * 2.0);
+                        painter.with_clip_rect(cell).text(egui::pos2(cell.min.x + PAD, cy), egui::Align2::LEFT_CENTER, shown, font_mono.clone(), text_color);
+                        tip_check(cell, turn.session_id.clone(), &mut tooltip);
+                    }
+                    let cell = cell_of_id("turn");
+                    if cell.width() > 0.0 {
+                        let shown = elide_to_width(ui, &turn.turn_id, font_mono.clone(), cell.width() - PAD * 2.0);
+                        painter.with_clip_rect(cell).text(egui::pos2(cell.min.x + PAD, cy), egui::Align2::LEFT_CENTER, shown, font_mono.clone(), text_color);
+                        tip_check(cell, turn.turn_id.clone(), &mut tooltip);
+                    }
+                }
                 // 4. Số request
                 {
-                    let cell = cell_of(4);
+                    let cell = cell_of_id("requests");
                     painter.with_clip_rect(cell).text(
                         egui::pos2(cell.min.x + PAD, cy),
                         egui::Align2::LEFT_CENTER,
@@ -2844,7 +3796,7 @@ impl NhLogsApp {
                 }
                 // 5. Loại (badge nối tiếp, clip ở mép ô)
                 {
-                    let cell = cell_of(5);
+                    let cell = cell_of_id("kind");
                     let cp = painter.with_clip_rect(cell);
                     let mut bx = cell.min.x + PAD;
                     for rt in &turn.request_types {
@@ -2855,7 +3807,7 @@ impl NhLogsApp {
                 }
                 // 6. Giao thức (badge)
                 {
-                    let cell = cell_of(6);
+                    let cell = cell_of_id("proto");
                     match proto_badge_label_turn(turn) {
                         Some(l) => {
                             let bridged = l.contains('→') && !l.ends_with("→—");
@@ -2875,7 +3827,7 @@ impl NhLogsApp {
                 }
                 // 7. Tokens / Cache — căn phải
                 {
-                    let cell = cell_of(7);
+                    let cell = cell_of_id("tokens");
                     painter.with_clip_rect(cell).text(
                         egui::pos2(cell.max.x - PAD, cy),
                         egui::Align2::RIGHT_CENTER,
@@ -2902,7 +3854,7 @@ impl NhLogsApp {
                 }
                 // 8. Chi phí — căn phải
                 {
-                    let cell = cell_of(8);
+                    let cell = cell_of_id("cost");
                     painter.with_clip_rect(cell).text(
                         egui::pos2(cell.max.x - PAD, cy),
                         egui::Align2::RIGHT_CENTER,
@@ -2913,7 +3865,7 @@ impl NhLogsApp {
                 }
                 // 9. Độ trễ — căn phải
                 {
-                    let cell = cell_of(9);
+                    let cell = cell_of_id("latency");
                     let text = match turn.latency_ms {
                         Some(lat) => format::format_duration_ms(lat),
                         None => "—".to_string(),
@@ -2928,7 +3880,7 @@ impl NhLogsApp {
                 }
                 // 10. Nguồn lỗi + Wire (badge tại x cố định của cột)
                 {
-                    let cell = cell_of(10);
+                    let cell = cell_of_id("error");
                     let cp = painter.with_clip_rect(cell);
                     let mut bx = cell.min.x + PAD;
                     if let Some(b) = badge::turn_error_stage_badge(turn) {
@@ -2943,7 +3895,7 @@ impl NhLogsApp {
                 }
                 // 11. Tags (badge nối tiếp, clip ở mép ô)
                 {
-                    let cell = cell_of(11);
+                    let cell = cell_of_id("tags");
                     let cp = painter.with_clip_rect(cell);
                     let mut tx = cell.min.x + PAD;
                     for t in &turn.tags {
@@ -3023,6 +3975,9 @@ impl NhLogsApp {
                 paint_table_tooltip(ui, &tip, pointer_pos, text_color);
             }
         });
+        if apply_col_resize(&mut self.cfg.turn_cols, TURN_COLS, resize_events) {
+            self.state_dirty = true;
+        }
         if let Some(turn) = toggle {
             let key = turn_key(&turn);
             if self.expanded_turn.as_deref() == Some(key.as_str()) {
@@ -3049,15 +4004,11 @@ impl NhLogsApp {
 }
 
 impl NhLogsApp {
-    /// Panel chi tiết trượt từ phải ~640px (SPEC §6/D3) — vẽ dạng lớp phủ
-    /// (Area neo phải), KHÔNG làm bảng co lại.
+    /// Panel chi tiết dính phải (SPEC §6): bảng trái thu nhỏ khi mở.
     fn render_detail_panel(&mut self, ctx: &egui::Context) {
         if self.panel.is_none() {
             return;
         }
-        let screen = ctx.screen_rect();
-        let width = 640.0f32.min(screen.width() - 16.0);
-        let pos = egui::pos2(screen.right() - width - 8.0, screen.top() + 8.0);
         let mut close = false;
         let mut filter_leg: Option<String> = None;
         let mut open_webui = false;
@@ -3072,20 +4023,26 @@ impl NhLogsApp {
         );
         let mut translate_req: Option<String> = None;
 
-        egui::Area::new(egui::Id::new("detail_panel"))
-            .fixed_pos(pos)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let dark = ui.visuals().dark_mode;
-                let fill = if dark { Color32::from_rgb(0x11, 0x1C, 0x33) } else { Color32::WHITE };
+        // v0.1.22: panel chi tiết DÍNH PHẢI (SidePanel) — mở ra thì
+        // bảng trái thu nhỏ, hai panel liền nhau theo chiều ngang;
+        // kéo vách ngăn đổi tỉ lệ, độ rộng được nhớ (mặc định 460 —
+        // bản phủ 640 cũ chủ chê quá khổ 2026-12-15).
+        let default_w = self.cfg.detail_width.clamp(380.0, 1000.0);
+        let resp = egui::SidePanel::right("detail_panel")
+            .frame(
                 egui::Frame::none()
-                    .fill(fill)
-                    .stroke(egui::Stroke::new(1.0, if dark { Color32::from_rgb(0x1E, 0x29, 0x3B) } else { Color32::from_rgb(0xE2, 0xE8, 0xF0) }))
-                    .rounding(egui::Rounding::same(8.0))
-                    .inner_margin(egui::Margin::same(12.0))
-                    .show(ui, |ui| {
-                        ui.set_width(width - 24.0);
-                        ui.set_max_height(screen.height() - 32.0);
+                    .fill(if ctx.style().visuals.dark_mode {
+                        palette::SURFACE
+                    } else {
+                        Color32::WHITE
+                    })
+                    .inner_margin(egui::Margin::same(12.0)),
+            )
+            .resizable(true)
+            .default_width(default_w)
+            .width_range(380.0..=1000.0)
+            .show(ctx, |ui| {
+                        let dark = ui.visuals().dark_mode;
                         let panel = self.panel.as_mut().unwrap();
                         ui.horizontal(|ui| {
                             ui.heading("Chi tiết request");
@@ -3405,8 +4362,12 @@ impl NhLogsApp {
                                 }
                             });
                         });
-                    });
             });
+        let shown_w = resp.response.rect.width();
+        if (shown_w - self.cfg.detail_width).abs() > 1.0 {
+            self.cfg.detail_width = shown_w;
+            self.state_dirty = true;
+        }
         if let Some(text) = copy_text {
             ctx.copy_text(text);
         }
@@ -3419,9 +4380,11 @@ impl NhLogsApp {
         if let Some(leg) = filter_leg {
             self.leg_id = leg;
             self.panel = None;
+            self.restore_panel_id = String::new();
             self.apply_filter_change();
         } else if close {
             self.panel = None;
+            self.restore_panel_id = String::new();
         }
         if let Some(t) = tag_add {
             if let Some(p) = &self.panel {

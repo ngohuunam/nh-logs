@@ -1,6 +1,6 @@
 [package]
 name = "nh-logs"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2021"
 description = "App Rust native xem Logs NH Router (Logs-only, M1 spike)"
 

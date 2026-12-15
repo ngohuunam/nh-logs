@@ -9,6 +9,27 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.22 — 2026-12-15
+
+### Thêm mới
+
+- Tab xem log: mỗi tab giữ riêng chế độ Request/Lượt, toàn bộ bộ lọc,
+  trang và panel chi tiết; tên tự sinh từ bộ lọc, bấm đúp đổi tên;
+  nút + sao chép bộ lọc tab hiện tại; tab nền khớp lỗi cuối mới hiện
+  số lỗi chưa xem. Phím tắt Ctrl+T/Ctrl+W/Ctrl+Tab.
+- Panel chi tiết dính phải liền bảng theo chiều ngang (mặc định
+  460px, kéo vách ngăn đổi tỉ lệ, nhớ độ rộng) thay lớp phủ 640px.
+- Cột Session ở bảng Requests (Turn mặc định ẩn); menu Cột đánh dấu
+  hiện/ẩn từng cột; kéo mép tiêu đề cột để chỉnh độ rộng, bấm đúp về
+  mặc định; nhớ riêng cho Request và Lượt.
+- Lọc Client thành danh sách chọn theo tên hiển thị thay ô nhập mã
+  nội bộ.
+- State bền: bộ tab, bộ lọc, trang, panel đang mở, lượt đang mở rộng,
+  độ rộng panel và cột được khôi phục khi mở lại ứng dụng.
+- Giao diện thiết kế lại theo mẫu đã duyệt: bảng màu navy, thẻ tab bo
+  góc với vạch nhấn và viên số lỗi chưa xem, chip lọc dạng viên
+  (Lỗi cuối đỏ), bo góc thống nhất cho nút/menu/ô nhập.
+
 ## v0.1.21 — 2026-12-14
 
 - Màn Lượt vẽ tay theo lưới cột cố định như màn Request (header + mọi

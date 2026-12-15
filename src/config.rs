@@ -5,6 +5,60 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Một tab log đã nhớ (v0.1.22): chế độ + toàn bộ bộ lọc riêng của tab.
+/// Tên rỗng = tự sinh từ bộ lọc; có tên = chủ đã đổi tên bằng bấm đúp.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TabCfg {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_view_mode")]
+    pub view_mode: String,
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub leg_id: String,
+    #[serde(default)]
+    pub cache_status: String,
+    #[serde(default)]
+    pub request_type: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub error_class: String,
+    #[serde(default)]
+    pub tag_filter: String,
+    #[serde(default = "default_since_preset")]
+    pub since_preset: String,
+    #[serde(default)]
+    pub triage: [bool; 7],
+    /// Trang đang xem của tab (khôi phục khi mở lại app).
+    #[serde(default = "default_page")]
+    pub page: i64,
+    /// Request đang mở panel chi tiết trong tab (rỗng = panel đóng).
+    #[serde(default)]
+    pub panel_request_id: String,
+    /// Lượt đang mở rộng (session_id, turn_id) trong tab Lượt.
+    #[serde(default)]
+    pub expanded: Option<(String, String)>,
+}
+
+fn default_page() -> i64 {
+    1
+}
+
+/// Trạng thái một cột bảng (v0.1.22): hiện/ẩn + độ rộng chủ đã kéo
+/// (None = mặc định; cột co giãn tự hấp thụ phần thừa).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColCfg {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub width: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_base_url")]
@@ -87,6 +141,28 @@ pub struct Config {
     /// "responses" (OpenAI Responses API, /v1/responses).
     #[serde(default = "default_translate_ai_protocol")]
     pub translate_ai_protocol: String,
+    /// v0.1.22: các tab log + tab đang mở. Rỗng = config cũ, app tự
+    /// dựng một tab từ các trường bộ lọc đơn ở trên.
+    #[serde(default)]
+    pub tabs: Vec<TabCfg>,
+    #[serde(default)]
+    pub active_tab: usize,
+    /// Độ rộng panel chi tiết dính phải (kéo vách ngăn để đổi).
+    #[serde(default = "default_detail_width")]
+    pub detail_width: f32,
+    /// Hiện/ẩn + độ rộng cột, riêng cho bảng Request và bảng Lượt.
+    #[serde(default)]
+    pub req_cols: Vec<ColCfg>,
+    #[serde(default)]
+    pub turn_cols: Vec<ColCfg>,
+    /// Client đã thấy (client_id, tên hiển thị) — nguồn cho dropdown
+    /// lọc Client theo tên, không bắt gõ mã nội bộ.
+    #[serde(default)]
+    pub known_clients: Vec<(String, String)>,
+}
+
+fn default_detail_width() -> f32 {
+    460.0
 }
 
 fn default_since_preset() -> String {
@@ -149,6 +225,12 @@ impl Default for Config {
             translate_ai_key: String::new(),
             translate_ai_model: String::new(),
             translate_ai_protocol: default_translate_ai_protocol(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            detail_width: default_detail_width(),
+            req_cols: Vec::new(),
+            turn_cols: Vec::new(),
+            known_clients: Vec::new(),
         }
     }
 }
