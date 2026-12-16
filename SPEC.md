@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.26**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.27**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -90,9 +90,10 @@ các cờ triage và `client_id`: số trên chip luôn phản ánh mọi client
 phù hợp với các bộ lọc nền khác. Export giữ bộ lọc khi chọn tối đa một
 client; chọn nhiều thì báo giới hạn thay vì xuất sai dữ liệu.
 
-Khi khởi động, ứng dụng lấy một trang Requests mới nhất (yêu cầu 1.000
-hàng, không mốc thời gian hay bộ lọc), gộp ID và tên theo `client_id`
-vào `known_clients`. Các trang Requests và Lượt tiếp tục bổ sung danh sách.
+Khi khởi động, ứng dụng chỉ lấy một trang Requests mới nhất (yêu cầu
+200 hàng, không mốc thời gian hay bộ lọc) khi `known_clients` còn trống;
+đã nhớ client thì không tải lại trang này. ID và tên được gộp theo
+`client_id` vào `known_clients`. Các trang Requests và Lượt tiếp tục bổ sung danh sách.
 Không đọc danh sách quản trị client. Client chưa từng xuất hiện trong các
 trang này hoặc bộ nhớ cấu hình có thể chưa hiện trong menu.
 
@@ -247,6 +248,64 @@ Poll dự phòng 10 giây khi đang mất kết nối giữ nguyên như trên.
   vùng chữ khi hàng thực sự có badge. Chỉ hàng `final_error` nhuộm nền đỏ nhạt; hàng
   đã cứu giữ nền trắng; lỗi phía client dùng badge xám. Giới hạn phiên
   hiển thị dạng chip `sess <đã dùng>/<cho phép> (<tối đa>)`.
+- **Hiệu năng render (F1/F2a, perffix-a; sửa kế accounting chiều cao,
+  perffix-b):** mỗi frame chỉ các hàng giao vùng nhìn thấy của vùng cuộn
+  (cộng đệm 2 hàng mỗi phía) mới được định dạng chữ/vẽ/tương tác; hàng
+  ngoài khoảng được thay bằng khoảng trống cùng chiều cao. Chiều cao
+  cuộn tổng được cấp phát đúng một lần: header + spacer trên + các hàng
+  được vẽ (bảng Requests cấp phát đúng một nhịp/hàng) + spacer dưới —
+  không còn khối tổng cấp phát chồng lên spacer, nên cuộn tới cuối
+  không còn vùng trống thừa và cuộn giữa không có khoảng trống. Hàm
+  thuần `visible_rows_before` tính khoảng vẽ; `table_scroll_height` và
+  `windowed_scroll_parts` chốt kế toán chiều cao (test biên riêng).
+  Ở bảng Lượt, chiều cao hàng mở rộng đo ở frame trước chỉ được cập nhật
+  bởi chính hàng mở rộng (`next_expanded_height`); hàng thường vẽ sau
+  không ghi đè về nhịp thường, nên hàng ngay sau hàng mở rộng vẫn nằm
+  trong khoảng vẽ khi đang nhìn thấy. Phím ↑/↓ vẫn cuộn tới hàng được
+  chọn (hàng chọn luôn nằm trong khoảng vẽ ở frame reveal). Tooltip
+  của ô chỉ được dựng chuỗi khi con trỏ thật sự nằm trên ô đó (trước
+  đây chuỗi được sao chép/dựng vô điều kiện cho mọi hàng mỗi frame);
+  nội dung tooltip không đổi. Mini mode giữ nguyên (tối đa 3 hàng,
+  không header). Riêng bảng Requests, closure cuộn ép
+  `item_spacing.y = 0` (perffix-c): spacing y toàn cục của app là 6px
+  sẽ cộng phantom sau mỗi allocate nên cursor đi nhanh hơn tọa độ
+  sơn thật của hàng, tổng nội dung phình và cuối bảng thừa vùng trống
+  dù spacer + hàng vẽ đã đúng một lần pitch — hàm thuần
+  `scroll_cursor_end` chốt điểm cuối cursor khớp `table_scroll_height`
+  ở mọi cửa sổ vẽ khi spacing_y = 0 (trước sửa, cửa sổ cuối
+  78..100 phình +144px ≈ 5,5 nhịp).
+  Đường chèn dòng từ SSE (F3, perffix-d) dựng row tối đa một lần mỗi
+  sự kiện/tab đủ điều kiện: kiểm-tra-rồi-chèn gộp một chỗ và row đã
+  dựng được mang thẳng sang bước chèn; các gate rẻ (trang/chế độ,
+  trùng id theo tham chiếu chuỗi, predicate filter-khớp chỉ từ payload
+  phẳng) chạy trước khi dựng row ở cả đường tab đang mở lẫn tab nền,
+  trong khi bản đầy đủ trên row đã dựng vẫn là quyết định cuối —
+  tập điều kiện chèn và khớp filter giữ nguyên. `normalize_with_bundle`
+  không còn deep-clone bundle, `effective_outcome`/`effective_client_id`
+  trả `Cow<str>` mượn chuỗi sẵn có. Số đếm chip từ facets được cache
+  theo chữ ký của `facets_variant()` cộng TTL ngắn `FACETS_TTL` = 20
+  giây: chỉ tải tay, chữ ký đổi, chưa có facets, hoặc quá TTL mới
+  gọi GET facets; tải tự động/nền cùng chữ ký trong TTL giữ số đếm
+  đang hiển thị (số đếm có thể cũ tối đa 20 giây). Chữ ký gồm đúng
+  các lọc nền mà facets giữ (`q`/khoảng/`leg`/tag/lớp lỗi...) và
+  không gồm `client`/`outcome`/cờ triage/phân trang (mốc khoảng
+  dùng preset ổn định thay cho `since_ts` trôi từng giây). Lỗi
+  facets giữ số cũ và không cập nhật mốc thành công; facets của
+  chữ ký cũ không ghi đè chữ ký mới. Nhịp repaint nền (F5,
+  perffix-f): không còn hẹn frame cứng 400ms khi ẩn / 500ms khi có
+  toast / 5s khi LIVE rảnh — mỗi frame chỉ hẹn đúng mốc kế tiếp sớm
+  nhất tính từ state (toast hết hạn, mốc Lost sau 15s im lặng byte,
+  poll dự phòng 10s khi gate đủ điều kiện, cổng tải tự động 2s; trần
+  500ms chỉ áp khi chưa có mốc nào mà còn tải/hàng đợi — đã có mốc thì
+  mốc luôn thắng trần kể cả mốc xa hơn 500ms — không mốc nào thì
+  không hẹn và thread nền tự đánh thức khi có kết quả). Cửa sổ ẩn
+  xuống tray và không có toast thì đi đường tắt: vẫn rút tray
+  action, xử lý kết quả nền, poll dự phòng và tooltip, nhưng không
+  vẽ viewport toast rỗng; khi cửa sổ hiện, viewport toast vẫn thường
+  trực như trước (tránh cửa sổ to giữa màn hình trên Windows).
+  Giao diện và hành vi nhìn thấy (toast hiện/hết hạn, menu/tooltip
+  tray, mốc Lost, nhịp dịch/kiểm tra cập nhật) không đổi (xem
+  M1-REPORT §49).
 - **Chọn hàng trong bảng Requests.** Bấm một hàng để mở chi tiết hoặc
   dùng ↑/↓ để di chuyển vùng chọn. Mỗi tab nhớ hàng được chọn riêng.
   Hai nút trên thanh phân trang đổi chế độ ngay, không tải lại bảng.
@@ -430,9 +489,12 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
   Trường `selection_mode` dùng chung cho các tab Requests, nhận giá trị
   `sticky_row` (Dính hàng, mặc định nếu cấu hình cũ thiếu trường này)
   hoặc `fixed_pos` (Cố định vị trí). Chế độ Lượt không dùng trường này.
-  Thay đổi trạng thái được ghi gộp cách nhau ít nhất 0,5 giây và ghi
-  lần cuối khi thoát, để mở lại ứng dụng khôi phục đúng không gian
-  làm việc. Số lỗi chưa xem trên tab và vị trí cuộn bảng không lưu.
+  Thay đổi trạng thái (kể cả token GitHub và cấu hình dịch nhập trong
+  Cấu hình) được ghi gộp qua cùng một cổng 500ms: chỉ khi có thay đổi
+  được đánh dấu hoặc cổng tới hạn mới snapshot trạng thái mọi tab và
+  ghi đĩa; file được ghi nguyên tử qua tạm + đổi tên. Khi thoát
+  (`on_exit` và nút Thoát trong Cấu hình) ghi nốt phần chưa tới cổng,
+  để mở lại ứng dụng khôi phục đúng không gian làm việc. Số lỗi chưa xem trên tab và vị trí cuộn bảng không lưu.
   `github_token` và `translate_ai_key` lưu dưới dạng văn bản rõ trong JSON.
   Dịch mặc định dùng `translate_provider=google` và `translate_ai_protocol=chat`.
 - `nh-logs.log` — log chẩn đoán, ghi nối từng dòng không đệm. Chỉ ghi

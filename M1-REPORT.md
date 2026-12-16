@@ -946,3 +946,301 @@ Lượt trước (bundle) đo GUI thật cho 6/4 GET trong cửa sổ 10 giây c
 - Trước cửa sổ sạch có đúng 3 GET tải đầu: `requests` trang 1 (tải đầu), `requests` `page_size=1000` (`discover_clients` có sẵn từ trước, ngoài cửa sổ), `facets` đi kèm tải đầu. Sự kiện cũ không bundle không xuất hiện vì stub ở hold không phát `body_second`.
 - Pha reconnect: đóng stream -> 1 cặp (requests+facets) ngay khi rớt (poll dự phòng 10 giây, đúng thiết kế) rồi stream mới mở -> đúng 1 cặp đối chiếu (log app `sse reconnected after loss — one-shot reconcile`), sau đó idle không thêm (tổng 4 GET trong cửa sổ reconnect 12 giây). Đây là đối chiếu một lần ĐÚNG thiết kế, nằm ngoài cửa sổ burst sạch.
 - Kết luận: không có GET do app gây trong cửa sổ burst sạch; không sửa hành vi app. Thêm test hồi quy `sseinsb_clean_burst_after_load_inserts_without_followup_load` chốt burst sạch không đặt dirty/auto_pending. `cargo test --release` **112/112 PASS** (111 + 1 mới; log `results/sseins-b-test.log`, đĩa trống ~9,0G trước cargo, tuần tự `CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2`). Không commit/push/bump/tag/release (version 0.1.25 giữ nguyên); không gọi `/api/clients`; không đối chiếu định kỳ; chưa kiểm chứng Windows/daemon thật v0.8.25.
+
+### Phát hành v0.1.26 (2026-12-16)
+
+Render burst được chủ máy duyệt 2026-12-16 00:09 +07. Bump một
+lần 0.1.25→0.1.26, CHANGELOG chốt v0.1.26, SPEC version cập
+nhật. Test local 112/112, windows-gnu 0 lỗi. Push base
+b2c8595111d14140505c24b158795820d8c0df88, commit/tag
+8bea912e687ed5f6f3481b1af3d29d1b134e86e0. CI run 49600645034
+completed/success. Asset nh-logs-v0.1.26-windows-x64.exe
+4.267.008 bytes, sha256
+97c541102c0563addb8cc6b708beffe84667bbe9b37f3ba880bce7b5742fbb71.
+Release: https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.26
+Chưa kiểm chứng: Windows thật + daemon thật v0.8.25; nút Cập
+nhật lỗi đỏ lần trước chưa rõ nguyên nhân.
+
+## 44. Hiệu năng render F1 + tooltip lazy F2(a) (perffix-a, chưa phát hành)
+
+- F1: `render_table` và `render_turns` chỉ format/layout/interact các
+  hàng giao clip rect của ScrollArea cộng đệm 2 hàng mỗi phía; hàng
+  ngoài khoảng vẽ được thay bằng spacer cùng chiều cao nên chiều cao
+  cuộn tổng không đổi. Hàm thuần `visible_rows_before` (test biên
+  riêng, 9 test). Bảng Lượt dùng chiều cao hàng mở rộng đo ở frame
+  trước để tính khoảng đúng trước khi vẽ. Reveal hàng chọn bằng phím
+  ↑/↓ giữ nguyên (hàng chọn luôn nằm trong khoảng vẽ ở frame reveal).
+  Mini mode giữ nguyên (tối đa 3 hàng).
+- F2(a): tooltip của ô chỉ dựng chuỗi khi con trỏ thật sự nằm trên ô
+  (closure dựng khi cần), cắt các bản sao chuỗi vô điều kiện mỗi
+  hàng/frame ở cả hai bảng. Nội dung tooltip không đổi.
+- Kiểm chứng: `cargo test --release` 121/121 PASS (112 cũ + 9 test
+  biên mới); smoke Xvfb với stub page_size=100 — log app ghi khoảng
+  hàng được định dạng mỗi frame (đầu trang 26–28/100, cuộn giữa
+  28–29/100 thay vì 100/100), ảnh trong results/ (perffix-a-shot*.png).
+  Số hàng được định dạng giảm từ toàn trang xuống còn số hàng nhìn
+  thấy cộng đệm; trước khi sửa mọi hàng đều được định dạng mỗi frame
+  (theo mã nguồn cũ). Không commit/push/bump/tag/release; không đổi
+  giao diện/hành vi nhìn thấy; chưa kiểm chứng Windows/daemon thật.
+
+## 45. Sửa kế accounting chiều cao cuộn sau verdict perffix-a (perffix-b, chưa phát hành)
+
+- ISSUE 1 (Requests phình chiều cao cuộn): `render_table` trước đây
+  cấp phát khối `total_h` đầy đủ rồi cộng thêm spacer trên/dưới, khiến
+  tổng chiều cao cuộn dài thêm phần hàng bị bỏ và cuối bảng thừa vùng
+  trống. Nay mỗi hàng được vẽ cấp phát đúng một nhịp (26px), spacer
+  đầu/cuối bù phần hàng bị bỏ; `total_h` chỉ còn là rect của painter
+  (`table_scroll_height`). Ba phần spacer + hàng vẽ + spacer khớp đúng
+  một lần tổng chiều cao (`windowed_scroll_parts`, có debug-assert).
+- ISSUE 2 (Lượt mở rộng bị ghi đè): `pending_expanded_height` trước đây
+  bị mọi hàng vẽ ghi đè, hàng thường kế tiếp kéo chiều cao về 26px làm
+  frame sau thiếu chiều cao mở rộng và có thể cắt hàng thật ngay sau.
+  Nay chỉ chính hàng mở rộng mới ghi chiều cao đo được, qua hàm thuần
+  `next_expanded_height` (không có đo lường thì giữ nguyên).
+- Kiểm chứng: `cargo test --release` 125/125 PASS (121 cũ + 4 test
+  thuần mới về `table_scroll_height`/`windowed_scroll_parts`/
+  `next_expanded_height`, gồm cả trường hợp hàng ngay sau hàng mở
+  rộng). Smoke Xvfb (stub 100 hàng/trang, tự xem ảnh trước khi đặt
+  tên): Requests cuộn giữa thật (header đã cuộn khỏi khung, timestamp
+  giữa trang, bảng đầy viewport, không trống giữa hàng —
+  perffix-b-shot1-requests-mid.png); cuộn tới cuối log giữ draw ở cuối
+  trang (draw …..100) — perffix-b-shot1b-requests-end.png (vùng trống
+  dưới hàng cuối trong ảnh là phần viewport chưa đầy do tổng nội dung
+  đúng một lần, không phải vùng cuộn thừa: bằng chứng ở log draw chạm
+  100 và ảnh giữa đầy viewport); bảng Lượt thật
+  (perffix-b-shot2-turns.png) và mở rộng một hàng Lượt kèm hàng kế
+  tiếp vẫn hiển thị ngay dưới vùng mở rộng
+  (perffix-b-shot3-turns-expanded.png, hàng mở rộng là lượt thứ hai
+  trong ảnh); mini mode thật 3 hàng không header
+  (perffix-b-shot4-mini.png, cửa sổ mini 1400x80 theo geometry + log
+  "mini mode ON/restored", ảnh crop đúng cửa sổ). Phím tắt 1/2/F9
+  không tới app trong Xvfb không WM như lượt trước đã ghi nhận nên
+  Lượt/mini được vào bằng config + click chuột, không suy đoán.
+  Không commit/push/bump/tag/release; không đổi giao diện/hành vi
+  nhìn thấy ngoài 2 sửa trên; không làm F3–F9; chưa kiểm chứng
+  Windows/daemon thật.
+
+## 46. Bằng chứng cuộn-cuối + một file rows duy nhất sau verdict perffix-b (perffix-c, chưa phát hành)
+
+- ISSUE 1 (rows log bị ghi đè): lượt perffix-b dùng 3 script smoke,
+  mỗi script ghi đè `perffix-b-rows-per-frame.txt` nên file cuối chỉ
+  còn 2 dòng mini trong khi result khai draw tới …100 và turns 3/3.
+  Lượt này MỘT lượt chạy duy nhất (`results/perffix-c-smoke.py`, sửa
+  tối thiểu từ smoke5/6/7 của b): mọi pha append nối tiếp vào MỘT
+  file cuối `results/perffix-c-rows-per-frame.txt` có nhãn pha
+  (Requests đầu trang → cuộn giữa → cuộn tối đa; Lượt; Lượt mở rộng;
+  mini), không lượt sau ghi đè lượt trước. Mọi khoảng draw khai trong
+  result đều có nguyên văn trong file cuối này.
+- ISSUE 2 (ảnh cuộn-cuối chưa đối chiếu): trước sửa, ở cuộn TỐI ĐA
+  THẬT (draw ổn định không đổi qua ≥3 lần đọc + thêm 10 nấc vẫn không
+  đổi) ảnh vẫn trống ~5–6 nhịp (130–150px) dưới hàng cuối trong khi
+  draw đã chạm hàng cuối — đó là bug thật, không phải viewport chưa
+  đầy. Nguyên nhân: kế toán spacer + hàng vẽ theo pitch của perffix-b
+  đã đúng một lần, nhưng closure cuộn của bảng Requests không ép
+  `item_spacing.y` về 0 như bảng Lượt trong khi spacing y toàn cục
+  của app là 6px; egui cộng 6px phantom sau MỖI allocate, cursor đi
+  nhanh hơn tọa độ sơn thật (hàng được sơn bằng painter tại
+  `header_h + lead + i*pitch` tính tay) nên tổng nội dung phình thêm
+  (cửa sổ cuối 78..100: 24 allocate × 6px = +144px) và egui cho cuộn
+  quá cuối thật đúng bằng vùng trống đó. Sửa tối thiểu: ép
+  `item_spacing.y = 0` đầu closure `render_table`. Hàm thuần
+  `scroll_cursor_end` + test `cursor_end_equals_scroll_height_at_zero_spacing`
+  chốt điểm cuối cursor khớp `table_scroll_height` ở mọi cửa sổ vẽ
+  khi spacing_y = 0 và lượng phantom khi spacing_y = 6.
+- Kiểm chứng: `cargo test --release` 126/126 PASS (125 của
+  perffix-b + 1 test thuần mới), chạy tuần tự CARGO_INCREMENTAL=0
+  CARGO_BUILD_JOBS=2, đĩa trống ~4,6G. Smoke Xvfb sau sửa (stub 100
+  hàng/trang, page_size=100, since=Tất cả; tự xem ảnh trước khi
+  khai): cuộn tối đa thật kết thúc ở draw 72..100 (trước sửa:
+  78..100) và ảnh `perffix-c-shot1-requests-end.png` — hàng cuối
+  15-12 23:17:47 (hàng 100/100) sát đáy viewport, trống dưới chỉ
+  ~0,6–0,8 nhịp; bảng Lượt mở rộng kèm hàng kế tiếp vẫn hiển thị
+  (`perffix-c-shot3-turns-expanded.png`); mini đúng 3 hàng, không
+  header/filter/footer, geometry 1400x80 + log "mini mode ON".
+  Tài liệu lỗi trước sửa giữ ở `perffix-c-rows-prefix.txt` /
+  `perffix-c-smoke-prefix.out` (không dùng làm bằng chứng cuối).
+  Không commit/push/bump/tag/release; không làm F3–F9; không đổi
+  giao diện/hành vi nhìn thấy ngoài sửa vùng trống cuộn-cuối; chưa
+  kiểm chứng Windows/daemon thật.
+
+
+## 47. Dựng row một lần + gate trước clone, đường SSE insert (perffix-d, chưa phát hành)
+
+- Đường tab đang mở trước đây dựng hai lần mỗi sự kiện đủ điều kiện
+  chèn: `insertable_live` dựng `to_row()`/`to_turn_row()` chỉ để kiểm
+  tra (bản đầu bị huỷ), rồi `try_insert_live` dựng lại. Nay kiểm-tra-
+  rồi-chèn gộp một chỗ (`build_insert_row_live`): gate rẻ → trùng →
+  predicate phẳng → dựng row đúng 1 lần → bản đầy đủ trên row; row
+  được mang thẳng sang bước chèn qua `LiveAction::Insert(BuiltRow)` +
+  `insert_built_row_live`. Đường Turns cùng mẫu.
+- Gate rẻ chạy TRƯỚC khi dựng row ở cả ba đường (tab đang mở qua
+  `build_insert_row_live`, tab nền và lần chèn trực tiếp qua
+  `try_insert_live`/`try_insert_live_turn`): page/mode gate sẵn có,
+  trùng `request_id` (so chuỗi tham chiếu) / trùng `(session, turn)`
+  trên chuỗi phẳng, và predicate filter-khớp không-cần-row
+  (`flat_filter_for_insert` / `flat_turn_filter_for_insert`: outcome/
+  client/leg/request_type/error_class/cache/tag/triage chứa). Các
+  predicate này chỉ nhanh-chặn — false ở đây chắc chắn false ở bản
+  đầy đủ (`matches_filter_for_insert` / `matches_turn_filter_for_insert`
+  trên row dựng vẫn là quyết định cuối khi thật sự chèn); tab nền đã
+  qua gate loaded/page mà trùng/không khớp không còn dựng row thừa.
+- `normalize_with_bundle` bỏ deep-clone nguyên 3 struct bundle:
+  `mem::take` tạm từng struct ra, patch bằng tham chiếu rồi đặt lại;
+  bundle còn nguyên cho `to_row()`/`to_turn_row()` dùng sau. Ở
+  `to_row()`/`to_turn_row()`, `tags`/`limit_usage` chỉ clone khi thật
+  sự cần (rỗng thì dùng `Vec::new()` thay vì clone vec rỗng) — kết
+  quả row không đổi. Clone vô điều kiện còn lại (các chuỗi phẳng
+  điền vào row/item mới) là bắt buộc vì row sở hữu dữ liệu của nó.
+- `effective_outcome()`/`effective_client_id()` (và `effective_leg_id`
+  cùng mẫu) trả `Cow<str>` mượn tham chiếu các chuỗi sẵn có thay vì
+  `String` mới mỗi lần gọi; mọi điểm gọi đã sửa, giá trị giữ nguyên.
+- Kiểm chứng: `cargo test --release` 130/130 PASS (126 của perffix-c
+  + 4 test thuần mới: `f3_live_insert_builds_row_once_and_gates_before_build`,
+  `f3_flat_gates_match_full_row_verdicts_on_swept_vectors` (17 bộ
+  lọc × 10 vector payload: gate phẳng và bản đầy đủ cho cùng kết
+  luận chặn/qua), `f3_effective_accessors_keep_values_and_borrow_existing_strings`,
+  `f3_normalize_keeps_bundle_intact_for_to_row`), chạy tuần tự
+  CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2, đĩa trống ~4,6G. Ngoài phạm
+  vi đợt này (ghi để đợt sau nếu còn ngân sách): clone `final_error`
+  cho toast (mục 5 audit, ~1% traffic). Không commit/push/bump/tag/
+  release; không lấn F4–F9; không đổi giao diện/hành vi nhìn thấy
+  (tập điều kiện chèn, khớp filter, giá trị `effective_*` giữ nguyên);
+  chưa kiểm chứng Windows/daemon thật. Smoke Xvfb chạy lại bằng
+  script của perffix-c (`perffix-c-smoke.py`, đầu ra
+  `results/perffix-d-smoke.out`): draws khớp lượt trước (đầu trang
+  0..25→0..27, giữa 51..81→51..82→52..82, cuối tối đa thật
+  71..100→72..100 kèm `MAX-CONFIRM ... stable_reads=3
+  confirm10_same=True`, turns 0..3, mini ON + geometry 1400x80) —
+  không hồi quy hiển thị (ảnh `perffix-c-shot1-requests-end.png`
+  được script chụp lại ở lượt này và đã tự xem: hàng cuối sát đáy
+  viewport, vùng trống dưới chỉ ~0,3–0,5 nhịp).
+
+## 48. Cache facets theo chữ ký + TTL theo tải (perffix-e, chưa phát hành)
+
+- Trước đây `spawn_tab_load` gửi GET `/api/logs/facets` nối tiếp sau
+  GET logs ở MỌI lần tải Requests (kể cả Auto/Background khi gần như
+  không có gì đổi), tốn một GET + daemon tính facet mỗi lần tải tự
+  động. Nay facets được cache theo chữ ký của `facets_variant()`:
+  chỉ fetch khi tải tay (Manual), chữ ký đổi, chưa có facets, hoặc
+  quá TTL ngắn `FACETS_TTL` = 20 giây; tải Auto/Background cùng chữ
+  ký trong TTL giữ nguyên facets đang hiển thị và bỏ GET. Lần tải
+  Requests đầu tiên (chưa có facets) luôn fetch.
+- Chữ ký (`LogQuery::facets_signature`, api.rs): đúng tập param
+  `facets()` gửi đi = `params(false)` của `facets_variant()` —
+  giữ `q`, `leg_id`, `cache_status`, `request_type`, `tag`,
+  `error_class`, `warning_code`, `trace_id`; bỏ `client_id`,
+  `outcome` và toàn bộ cờ triage (như `facets_variant()` sẵn có);
+  không gồm phân trang (`page`/`page_size`) vì `facets()` dùng
+  `params(false)`. `since_ts` được thay bằng `since_preset`
+  ("1h"/"24h"/...) làm khóa khoảng: `since_ts` là mốc tuyệt đối
+  trôi theo từng giây (`now - preset`) nên hai lần tải cùng preset
+  không bao giờ trùng chữ ký.
+- Semantics lỗi giữ nguyên: lỗi facets giữ facets cũ, không chặn
+  bảng chính và KHÔNG cập nhật mốc lấy thành công (lần đủ điều
+  kiện sau thử lại). Facets trả về cho chữ ký cũ/không còn khớp
+  trạng thái hiện tại không ghi đè số đếm của chữ ký mới: ngoài
+  generation guard sẵn có ở handler, `Msg::Facets` mang chữ ký
+  lúc gửi và chỉ ghi khi đúng chữ ký đang chờ và còn khớp bộ lọc
+  hiện hành (`record_facets_ok`); lỗi chỉ bỏ chữ ký chờ
+  (`record_facets_err`). Health gate và đường Turns không đụng.
+- Kiểm chứng: `cargo test --release` 133/133 PASS (130 của
+  perffix-d + 3 test thuần mới:
+  `facets_signature_ignores_excluded_fields_paging_and_since_drift`,
+  `f4_facets_fetch_decision_signature_manual_ttl_missing`,
+  `f4_facets_record_only_on_matching_success_and_keep_on_error`),
+  chạy tuần tự CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2, đĩa trống
+  ~4,6G. Không commit/push/bump/tag/release; không lấn F5–F9;
+  không đổi giao diện ngoài số đếm chip có thể cũ tối đa 20 giây
+  (đánh đổi đã nêu ở audit); chưa smoke runtime/daemon thật ở
+  đợt này (render không bắt buộc).
+
+## 49. Nhịp repaint nền theo mốc kế tiếp + đường tắt khi ẩn (perffix-f, chưa phát hành)
+
+- Trước đây cửa sổ ẩn hẹn frame 400ms vô điều kiện và mỗi frame đó
+  vẫn chạy trọn `update()` (kể cả `render_toast_window` trên viewport
+  rỗng) — 2,5 fps nền ngay cả khi rảnh. LIVE bật mà rảnh hẹn 5s/frame
+  chỉ để lật mốc Lost>15s + tươi tooltip; toast sống hẹn cứng 500ms.
+  Trace mọi chỗ hẹn trong `update()` (app.rs): (1) ẩn 400ms —
+  BỎ, thay bằng đường tắt dưới đây; (2) toast 500ms — BỎ, thay bằng
+  mốc hết hạn sớm nhất; (3) khối nhịp nền: đang tải 500ms + LIVE
+  rảnh 5s + hàng đợi 100ms + `auto_retry_delay` theo mốc cổng 2s —
+  trần 500ms chỉ khi chưa có mốc nào mà còn tải/hàng đợi (mốc có thì luôn thắng trần — sửa wording ở đợt perffix-g, §50), giữ
+  nguyên mốc cổng auto, bỏ nhịp 5s thay bằng mốc Lost chính xác
+  (byte cuối + `SILENCE_LIMIT` 15s, chỉ khi LIVE Connected chưa
+  Lost) và thêm mốc poll dự phòng kế tiếp (chỉ khi
+  `sse::should_fallback_poll` đủ điều kiện). Các đường còn lại giữ
+  nguyên, không đụng: mọi thread nền (tải bảng/facets/detail/tags/
+  export, health, dịch, kiểm tra/tải bản mới, SSE) đều tự
+  `request_repaint()` qua `ctx_handle` khi có kết quả; thread pump
+  tray + subclass Win32 (tray.rs) tự `request_repaint()` và tự hiện
+  cửa sổ ở mức OS cho Show/OnlyErrors/double-click, Quit thoát tại
+  chỗ — nhịp tray không dựa vào frame nền. Translation/update-check
+  không có hẹn riêng (kết quả về qua `Msg` + repaint) nên không cần
+  mốc; poll dự phòng DỰA vào frame nền nên mốc kế tiếp gồm cả nó.
+- Hàm thuần `next_repaint_delay(WakeInputs)` (app.rs) lấy mốc nhỏ
+  nhất trong {toast hết hạn, Lost, poll dự phòng, cổng auto}; sàn
+  16ms chống vòng lặp bận khi mốc đã tới. Không mốc + không việc
+  nền → không hẹn (`None`). TTL toast 10s gom về hằng `TOAST_TTL`
+  dùng chung cho hết hạn và mốc hẹn.
+- Đường tắt khi ẩn: khi `window_hidden` và không có toast, sau khi
+  đã chạy hết phần xử lý cần thiết trong frame (sync state, rút tray
+  action + poll trực tiếp, pump `Msg`, cổng tải tự động, poll dự
+  phòng, hẹn mốc kế tiếp) thì chỉ cập nhật tooltip tray rồi return —
+  không gọi `render_toast_window` (viewport rỗng) và không vẽ cửa sổ
+  chính. Khi cửa sổ hiện, `render_toast_window` vẫn được gọi mỗi
+  frame như cũ (viewport thường trực tránh cửa sổ to giữa màn hình
+  trên Windows — ghi chú v0.1.18 giữ nguyên); ẩn mà có toast cũng đi
+  qua nó để toast vẫn hiện/hết hạn đúng mốc.
+- Kiểm chứng: `cargo test --release` 136/136 PASS (133 của
+  perffix-e + 3 test thuần mới `f5_wake_tests`: không mốc không
+  hẹn, mốc toast/Lost/poll, mốc sớm nhất thắng + trần việc nền +
+  sàn), chạy tuần tự CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2.
+  Không commit/push/bump/tag/release; không lấn F6–F9 (phần hẹn
+  toast thuộc F5 đã làm ở đây; viewport thường trực ở đường hiện
+  giữ nguyên); không đổi giao diện/hành vi nhìn thấy. NOT_VERIFIED:
+  runtime/daemon thật và Windows (không smoke ở đợt này).
+
+## 50. Gộp lưu cấu hình + wording F5 (perffix-g, chưa phát hành)
+
+- Wording F5 (sửa theo verdict perffix-f): `next_repaint_delay` cho
+  mốc luôn thắng trần `BACKGROUND_WAIT_CEILING` 500ms kể cả khi mốc
+  xa hơn 500ms; trần chỉ áp khi chưa có mốc nào mà còn việc nền.
+  Sửa SPEC §4 + §49 dưới đây cho khớp code, bỏ khẳng định nhịp
+  "Đang tải lại…" không đổi (trần này không giữ nhịp cố định đó).
+  Hành vi code F5 không đổi ở đợt này.
+- F7 — gộp lưu cấu hình qua một cổng 500ms: token GitHub và cấu hình
+  dịch trong Cấu hình không còn `config::save` ngay mỗi ký tự; ô
+  nhập đổi chỉ đánh dấu `state_dirty` (cổng trong
+  `sync_persisted_state` và đường thoát ghi đĩa). Snapshot
+  `to_cfg` mọi tab chỉ chạy khi `state_dirty` hoặc cổng 500ms tới hạn
+  (`snapshot_tab_state` + mốc `last_state_snapshot`), frame rảnh
+  không dựng `Vec<TabCfg>` mỗi frame. `config::save` ghi nguyên tử
+  qua `config.json.tmp` + rename. `on_exit` và nút Thoát trong Cấu
+  hình (`quit_app`) gọi `flush_persisted_state` ghi nốt phần chưa tới
+  cổng; Quit từ tray đi thẳng `process::exit` ở pump nên vẫn trông
+  vào bản ghi gộp 500ms như trước.
+- F6 — `discover_clients` chỉ chạy khi `known_clients` trống và lấy
+  trang 200 thay 1000 (đã nhớ client thì không tải lại trang chỉ để
+  khôi phục cùng danh sách).
+- F8 — line-reader SSE dùng `std::mem::take` thay `clone` mỗi dòng.
+- F9 — đã phủ bởi F5: hẹn repaint theo mốc hết hạn sớm nhất của
+  toast đang sống (`TOAST_TTL` dùng chung để retain hết hạn trong
+  `render_toast_window`), không còn nhịp 500ms cứng riêng cho toast;
+  không sửa trùng ở đợt này.
+- Kiểm chứng: `cargo test --release` (xem result perffix-g); render
+  Xvfb bảng chính + Cấu hình dưới stub (ảnh vào results/). Không
+  commit/push/bump/tag/release; không đổi giao diện/hành vi nhìn
+  thấy ngoài các mục trên. NOT_VERIFIED: runtime Windows (đường
+  rename/Thoát thật), daemon thật.
+
+## 51. Vệ sinh cây + wording Quit-tray (perffix-h, chưa phát hành)
+
+- Xoá `results-tmp-checkpoint.md` sót trong cây nguồn (verdict
+  perffix-g); cây nay gồm đúng 37 file nguồn như tar gốc, không còn
+  file rác ngoài phạm vi nguồn.
+- Sửa câu CHANGELOG mục F7/perffix-g cho khớp code: `on_exit` và nút
+  Thoát trong Cấu hình (`quit_app`) flush ghi nốt phần chưa tới cổng
+  500ms; riêng Quit từ tray ở pump đi thẳng `process::exit` nên chỉ
+  trông vào bản ghi gộp 500ms, phần <500ms cuối có thể chưa ghi.
+  Không đổi code/hành vi; rename nguyên tử trên Windows vẫn
+  NOT_VERIFIED như §50.

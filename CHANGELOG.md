@@ -9,6 +9,67 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.27 — 2026-12-16
+
+### Hiệu năng
+
+- Bảng Requests và bảng Lượt chỉ còn định dạng/vẽ/tương tác các hàng
+  nằm trong vùng nhìn thấy (thêm đệm 2 hàng mỗi phía) thay vì toàn bộ
+  trang (50–100 hàng) mỗi khung hình. Chiều cao cuộn tổng cấp phát đúng
+  một lần (spacer + hàng vẽ; bảng Lượt chỉ cập nhật chiều cao mở rộng từ
+  chính hàng mở rộng), nên cuộn giữa không trống và cuối bảng không còn
+  vùng trống thừa. Tooltip của ô chỉ dựng nội dung khi con trỏ thật sự
+  nằm trên ô đó, không đổi nội dung hiển thị. Đo bằng stub (100
+  hàng/trang): số hàng được định dạng mỗi khung hình giảm xuống còn
+  khoảng số hàng nhìn thấy cộng đệm (xem M1-REPORT §44–45).
+- Sửa vùng trống thừa cuối bảng Requests khi cuộn tối đa (perffix-c):
+  closure cuộn của bảng này nay ép khoảng cách dọc giữa các allocate
+  bằng 0 như bảng Lượt, để cursor khớp tọa độ sơn thật của hàng; trước
+  sửa, khoảng cách dọc toàn cục 6px cộng phantom sau mỗi allocate
+  khiến tổng nội dung phình thêm ~144px ở cửa sổ cuối và egui cho cuộn
+  quá cuối thật. Hành vi nhìn thấy không đổi ngoài việc hết vùng trống
+  thừa ở cuối bảng (xem M1-REPORT §46).
+- Đường chèn dòng mới từ SSE đỡ tốn hơn (perffix-d): mỗi sự kiện đủ
+  điều kiện chỉ còn dựng dòng một lần (trước đây dựng để kiểm tra rồi
+  dựng lại khi chèn), sự kiện trùng hoặc không khớp bộ lọc bị chặn
+  bởi các kiểm tra rẻ trước khi dựng dòng, payload bundle không còn
+  bị sao chép nguyên khối khi chuẩn hóa, và các giá trị suy diễn
+  outcome/client được mượn từ chuỗi sẵn có thay vì tạo chuỗi mới mỗi
+  lần. Hành vi nhìn thấy và điều kiện chèn giữ nguyên (xem M1-REPORT
+  §47).
+- Số đếm chip từ facets không còn được tải lại ở mọi lần tải bảng
+  (perffix-e): facets được cache theo chữ ký của các lọc nền mà
+  facet giữ lại (bỏ client/outcome/cờ triage/phân trang; khoảng
+  dùng preset thay mốc tuyệt đối trôi từng giây) với TTL 20 giây.
+  Tải tự động/nền cùng chữ ký trong TTL bỏ qua GET facets và giữ
+  số đếm đang hiển thị; tải tay, đổi chữ ký, chưa có facets hoặc
+  quá TTL vẫn tải như trước. Lỗi facets giữ số cũ, không chặn bảng
+  chính (xem M1-REPORT §48).
+- Nhịp repaint nền đỡ tốn hơn (perffix-f): bỏ ba nhịp hẹn cứng —
+  400ms vô điều kiện khi cửa sổ ẩn ở tray, 500ms khi còn toast, 5s
+  khi LIVE rảnh — thay bằng hẹn đúng mốc kế tiếp sớm nhất (trần
+  500ms chỉ khi chưa có mốc nào mà còn việc nền; có mốc thì mốc
+  luôn thắng trần) (toast
+  hết hạn đúng 10s, mốc "Mất kết nối" sau 15s im lặng byte, poll dự
+  phòng và cổng tải tự động theo mốc sẵn có); không có mốc nào thì
+  không hẹn frame nền, các thread nền tự đánh thức UI khi có kết
+  quả. Cửa sổ ẩn mà không có toast nay đi đường tắt: vẫn xử lý tray,
+  kết quả nền và tooltip nhưng không vẽ viewport toast rỗng mỗi
+  frame. Toast, menu/tooltip tray và mốc Lost vẫn đúng lúc như
+  trước (xem M1-REPORT §49).
+- Gộp lưu cấu hình đỡ tốn hơn (perffix-g): token GitHub và cấu hình
+  dịch nhập trong Cấu hình không còn ghi đĩa ngay mỗi ký tự — cùng
+  đi qua cổng ghi gộp 500ms với trạng thái tab, snapshot mọi tab chỉ
+  chạy khi có thay đổi hoặc cổng tới hạn, config ghi nguyên tử qua
+  file tạm + đổi tên. Thoát thường (`on_exit`) và nút Thoát trong
+  Cấu hình ghi nốt phần chưa tới cổng; riêng Quit từ tray ở pump đi
+  thẳng `process::exit` nên chỉ trông vào bản ghi gộp 500ms, phần
+  thay đổi trong <500ms cuối có thể chưa ghi. Khởi
+  động chỉ tải trang khám phá client (200 hàng) khi chưa nhớ client
+  nào; thread đọc dòng SSE đỡ một lần sao chép mỗi dòng. Hẹn hết
+  hạn toast theo mốc đúng (F9) đã phủ bởi nhịp repaint F5 ở trên
+  (xem M1-REPORT §50).
+
 ## v0.1.26 — 2026-12-16
 
 ### Thêm mới

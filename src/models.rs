@@ -4,6 +4,7 @@
 //! để backend thêm/bớt trường không làm app chết.
 
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -497,54 +498,57 @@ impl RequestLoggedEvent {
 
     /// Outcome hieu luc: phang truoc, thieu thi suy tu bundle
     /// (prompt `error` -> `final_error`, `ok` -> `success`).
-    pub fn effective_outcome(&self) -> String {
+    /// Trả `Cow` mượn tham chiếu các chuỗi sẵn có thay vì cấp phát
+    /// `String` mới ở mọi lần gọi (các nhánh giá trị hằng số cũng mượn
+    /// chuỗi tĩnh) — giá trị giữ nguyên.
+    pub fn effective_outcome(&self) -> Cow<'_, str> {
         if !self.outcome_category.is_empty() {
-            return self.outcome_category.clone();
+            return Cow::Borrowed(&self.outcome_category);
         }
         if let Some(pr) = &self.prompt {
             match pr.turn_status.as_str() {
-                "error" => return "final_error".to_string(),
-                "ok" => return "success".to_string(),
+                "error" => return Cow::Borrowed("final_error"),
+                "ok" => return Cow::Borrowed("success"),
                 "" => {}
-                other => return other.to_string(),
+                other => return Cow::Borrowed(other),
             }
         }
         if let Some(r) = &self.request {
             if !r.outcome_category.is_empty() {
-                return r.outcome_category.clone();
+                return Cow::Borrowed(&r.outcome_category);
             }
         }
-        String::new()
+        Cow::Borrowed("")
     }
 
-    pub fn effective_client_id(&self) -> String {
+    pub fn effective_client_id(&self) -> Cow<'_, str> {
         if !self.client_id.is_empty() {
-            return self.client_id.clone();
+            return Cow::Borrowed(&self.client_id);
         }
         if let Some(r) = &self.request {
             if !r.client_id.is_empty() {
-                return r.client_id.clone();
+                return Cow::Borrowed(&r.client_id);
             }
         }
         if let Some(pr) = &self.prompt {
             if !pr.client_id.is_empty() {
-                return pr.client_id.clone();
+                return Cow::Borrowed(&pr.client_id);
             }
         }
         if let Some(sess) = &self.session {
-            return sess.client_id.clone();
+            return Cow::Borrowed(&sess.client_id);
         }
-        String::new()
+        Cow::Borrowed("")
     }
 
-    pub fn effective_leg_id(&self) -> String {
+    pub fn effective_leg_id(&self) -> Cow<'_, str> {
         if !self.leg_id.is_empty() {
-            return self.leg_id.clone();
+            return Cow::Borrowed(&self.leg_id);
         }
         if let Some(r) = &self.request {
-            return r.leg_id.clone();
+            return Cow::Borrowed(&r.leg_id);
         }
-        String::new()
+        Cow::Borrowed("")
     }
 
     /// Chuan hoa bundle v0.8.25 vao truong phang: chi dien truong phang
@@ -552,16 +556,22 @@ impl RequestLoggedEvent {
     /// tinh) — phang daemon da gui luon thang, bundle thang phan con
     /// thieu. Moi quyet dinh downstream doc phang da chuan hoa nay.
     pub fn normalize_with_bundle(mut self) -> Self {
-        if let Some(req) = self.request.clone() {
+        // F3: mem::take tạm từng struct bundle ra, patch bằng tham
+        // chiếu rồi đặt lại — bỏ deep-clone nguyên 3 struct; bundle
+        // còn nguyên cho to_row()/to_turn_row() dùng sau.
+        if let Some(req) = self.request.take() {
             self.patch_from_request(&req);
+            self.request = Some(req);
         }
-        if let Some(pr) = self.prompt.clone() {
+        if let Some(pr) = self.prompt.take() {
             self.patch_from_prompt(&pr);
+            self.prompt = Some(pr);
         }
-        if let Some(sess) = self.session.clone() {
-            if self.session_id.is_empty() { self.session_id = sess.session_id; }
-            if self.client_id.is_empty() { self.client_id = sess.client_id; }
-            if self.client_label.is_empty() { self.client_label = sess.client_label; }
+        if let Some(sess) = self.session.take() {
+            if self.session_id.is_empty() { self.session_id = sess.session_id.clone(); }
+            if self.client_id.is_empty() { self.client_id = sess.client_id.clone(); }
+            if self.client_label.is_empty() { self.client_label = sess.client_label.clone(); }
+            self.session = Some(sess);
         }
         self
     }
@@ -742,9 +752,9 @@ impl RequestLoggedEvent {
             reasoning_tokens: self.reasoning_tokens.unwrap_or(0).max(0),
             route_reason: None,
             trace_id: self.trace_id.clone(),
-            tags: self.tags.clone(),
+            tags: if self.tags.is_empty() { Vec::new() } else { self.tags.clone() },
             attempts: Vec::new(),
-            limit_usage: self.limit_usage.clone(),
+            limit_usage: if self.limit_usage.is_empty() { Vec::new() } else { self.limit_usage.clone() },
         })
     }
 
@@ -777,14 +787,14 @@ impl RequestLoggedEvent {
             if row.drift_count.is_none() { row.drift_count = self.drift_count; }
             if row.tags.is_empty() && !self.tags.is_empty() { row.tags = self.tags.clone(); }
             if row.turn_status.is_empty() {
-                row.turn_status = match self.effective_outcome().as_str() {
+                row.turn_status = match &*self.effective_outcome() {
                     "final_error" => "error".to_string(),
                     _ => "ok".to_string(),
                 };
             }
             return Some(row);
         }
-        let outcome = self.effective_outcome();
+        let outcome = &*self.effective_outcome();
         Some(LogTurnItem {
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
@@ -810,7 +820,7 @@ impl RequestLoggedEvent {
             gate_blocked_count: if outcome == "gate_blocked_all" { Some(1) } else { None },
             client_4xx_count: if outcome == "client_4xx" { Some(1) } else { None },
             disconnected_count: if self.status_code == 499 { Some(1) } else { None },
-            tags: self.tags.clone(),
+            tags: if self.tags.is_empty() { Vec::new() } else { self.tags.clone() },
             ..Default::default()
         })
     }
@@ -1110,5 +1120,55 @@ mod tests {
         let trow = ev2.to_turn_row().expect("prompt du ve luot");
         assert_eq!(trow.turn_status, "error");
         assert_eq!(ev2.effective_outcome(), "final_error");
+    }
+
+    #[test]
+    fn f3_effective_accessors_keep_values_and_borrow_existing_strings() {
+        // Gia tri giu nguyen qua Cow; nhanh co chuoi san phai vay
+        // tham chieu (khong cap phat) — con tro chua bien sinh.
+        let ev = RequestLoggedEvent {
+            outcome_category: "recovered".into(),
+            client_id: "claude-code".into(),
+            leg_id: "A-1".into(),
+            ..Default::default()
+        };
+        assert_eq!(&*ev.effective_outcome(), "recovered");
+        assert_eq!(&*ev.effective_client_id(), "claude-code");
+        assert_eq!(&*ev.effective_leg_id(), "A-1");
+        assert!(std::ptr::eq(
+            &*ev.effective_outcome() as *const str,
+            ev.outcome_category.as_str()
+        ));
+        assert!(std::ptr::eq(
+            &*ev.effective_client_id() as *const str,
+            ev.client_id.as_str()
+        ));
+        // Nhanh suy dien tu bundle: gia tri cu giu nguyen.
+        let ev2: RequestLoggedEvent = serde_json::from_str(
+            r#"{"prompt":{"session_id":"s","turn_id":"t","turn_status":"error","client_id":"cc"}}"#,
+        )
+        .unwrap();
+        assert_eq!(&*ev2.effective_outcome(), "final_error");
+        assert_eq!(&*ev2.effective_client_id(), "cc");
+        let ev3 = RequestLoggedEvent::default();
+        assert_eq!(&*ev3.effective_outcome(), "");
+        assert_eq!(&*ev3.effective_client_id(), "");
+        assert_eq!(&*ev3.effective_leg_id(), "");
+    }
+
+    #[test]
+    fn f3_normalize_keeps_bundle_intact_for_to_row() {
+        // mem::take tam roi dat lai: bundle sau chuan hoa van nguyen
+        // (to_row dung thang bundle, khong phai phang da va).
+        let raw = r#"{"request_id":"req-n","request":{"request_id":"req-n","session_id":"sess-1","turn_id":"turn-1","timestamp":1764900000.5,"client_id":"claude-code","client_label":"Claude Code","request_type":"TEXT_TOOL","leg_id":"A-1","model_id":"m","path_summary":"A-1 -> B-1","outcome_category":"success","status_code":200,"input_tokens":48200,"output_tokens":1200,"cached_tokens":36200,"total_tokens":49400,"cache_pct":75.0,"cache_write_tokens":10,"reasoning_tokens":5,"warning_count":0,"drift_count":0,"tags":[],"limit_usage":[],"attempts":[]}}"#;
+        let ev: RequestLoggedEvent = serde_json::from_str(raw).unwrap();
+        let before = ev.request.clone();
+        let norm = ev.normalize_with_bundle();
+        assert_eq!(norm.request, before, "bundle con nguyen sau normalize");
+        assert!(norm.has_bundle());
+        let row = norm.to_row().expect("bundle van dung duoc dong");
+        assert_eq!(row.input_tokens, 48200);
+        assert_eq!(row.cache_pct, Some(75.0));
+        assert_eq!(row.path_summary, "A-1 -> B-1");
     }
 }

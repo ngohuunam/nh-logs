@@ -308,9 +308,15 @@ pub fn load() -> Config {
     }
 }
 
+/// F7 (perffix-g): ghi nguyên tử qua file tạm cùng thư mục + rename —
+/// tiến trình chết/reset giữa lần ghi không để lại config.json rỗng,
+/// và lần lưu sau vẫn ghi đè file hỏng như trước.
 pub fn save(cfg: &Config) -> std::io::Result<()> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
     let text = serde_json::to_string_pretty(cfg).unwrap_or_default();
-    std::fs::write(config_path(), text)
+    let path = config_path();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
 }

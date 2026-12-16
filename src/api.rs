@@ -151,6 +151,22 @@ impl LogQuery {
         q.exclude_disconnected = false;
         q
     }
+
+    /// Chữ ký cache facets (perffix-e F4): đúng tập param mà GET facets
+    /// gửi đi — `params(false)` của `facets_variant()` (không phân trang;
+    /// đã bỏ client/outcome/cờ triage) — trừ `since_ts` được thay bằng
+    /// `since_key` ổn định do caller cấp: `since_ts` là mốc tuyệt đối
+    /// trôi theo từng giây (`now - preset`) nên hai lần tải liên tiếp
+    /// cùng preset không bao giờ trùng nếu đưa thẳng vào chữ ký, trong
+    /// khi preset ("1h"/"24h"/...) là thứ thật sự quyết định cửa sổ.
+    pub fn facets_signature(&self, since_key: &str) -> String {
+        let mut variant = self.facets_variant();
+        variant.since_ts = None;
+        let mut sig = variant.query_string(false);
+        sig.push_str("|since=");
+        sig.push_str(since_key);
+        sig
+    }
 }
 
 /// Validate tag phía client (SPEC §3.2 A8): ≤ 64 ký tự, ký tự in được,
@@ -551,6 +567,40 @@ mod tests {
         assert!(f.outcome.is_empty() && !f.has_failover && !f.protocol_bridged);
         let fs = f.query_string(false);
         assert!(!fs.contains("outcome=") && !fs.contains("has_failover"), "{fs}");
+    }
+    #[test]
+    fn facets_signature_ignores_excluded_fields_paging_and_since_drift() {
+        // F4: chữ ký = đúng param GET facets gửi (facets_variant +
+        // params(false)); outcome/client/triage/trang/page_size đổi
+        // không đổi chữ ký; since_ts trôi theo thời gian nhưng cùng
+        // preset (since_key) thì chữ ký giữ nguyên; preset/q đổi thì đổi.
+        let mut q = LogQuery {
+            page: 1,
+            page_size: 50,
+            q: "abc".into(),
+            leg_id: "leg1".into(),
+            cache_status: "hit".into(),
+            request_type: "chat".into(),
+            tag: "t1".into(),
+            error_class: "5xx".into(),
+            since_ts: Some(1000.0),
+            ..Default::default()
+        };
+        let base = q.facets_signature("1h");
+        q.page = 7;
+        q.page_size = 10;
+        q.outcome = "final_error".into();
+        q.client_id = "c9".into();
+        q.has_failover = true;
+        q.has_drift = true;
+        q.protocol_bridged = true;
+        q.exclude_disconnected = true;
+        assert_eq!(q.facets_signature("1h"), base);
+        q.since_ts = Some(999_999.0);
+        assert_eq!(q.facets_signature("1h"), base);
+        assert_ne!(q.facets_signature("24h"), base);
+        q.q = "khac".into();
+        assert_ne!(q.facets_signature("1h"), base);
     }
     #[test]
     fn sse_ticket_headers_stable_for_every_attempt() {

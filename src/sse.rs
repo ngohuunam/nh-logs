@@ -263,20 +263,21 @@ enum LineMsg {
 
 /// Dựng thread đọc dòng cho 1 stream: đẩy từng dòng (nguyên văn, còn \n)
 /// qua kênh; EOF/lỗi đọc thành thông điệp cuối rồi thread kết thúc.
+/// F8 (perffix-g): `mem::take` thay `clone` mỗi dòng — byte đã đọc không
+/// còn cần giữ lại (lần read kế dựng `String` mới, rỗng).
 fn spawn_line_reader(resp: reqwest::blocking::Response) -> Receiver<LineMsg> {
     let (tx, rx) = channel::<LineMsg>();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(resp);
         let mut line = String::new();
         loop {
-            line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => {
                     let _ = tx.send(LineMsg::Eof);
                     break;
                 }
                 Ok(_) => {
-                    if tx.send(LineMsg::Line(line.clone())).is_err() {
+                    if tx.send(LineMsg::Line(std::mem::take(&mut line))).is_err() {
                         break; // vòng chính đã bỏ lần nối này
                     }
                 }

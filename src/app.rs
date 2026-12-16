@@ -24,10 +24,66 @@ use crate::toast::{ToastAction, ToastGrouper};
 use crate::tray::{TrayAction, TrayHandle};
 use crate::wire;
 
+/// F5 (perffix-f): TTL của một toast — dùng chung cho lúc hết hạn trong
+/// `render_toast_window` và mốc hẹn frame kế tiếp (trước đây hẹn cứng
+/// 500ms; nay hẹn đúng mốc này).
+const TOAST_TTL: Duration = Duration::from_secs(10);
+/// F5: trần 500ms chỉ áp khi CHƯA CÓ mốc nào (vd đang tải dở) — khi
+/// đã có mốc thì mốc luôn thắng trần, kể cả mốc xa hơn 500ms; trần
+/// này không giữ nhịp "Đang tải lại…" cố định.
+const BACKGROUND_WAIT_CEILING: Duration = Duration::from_millis(500);
+/// F5: sàn cho mọi hẹn — mốc đã tới/quá không được thành vòng lặp bận.
+const MIN_REPAINT_DELAY: Duration = Duration::from_millis(16);
+
+/// F5: mọi mốc thời gian mà frame nền thật sự cần thức dậy — input thuần
+/// của [`next_repaint_delay`]. `None` = mốc đó không áp dụng.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WakeInputs {
+    /// Còn toast sống: hẹn tới khi toast hết hạn sớm nhất.
+    toast_expires_in: Option<Duration>,
+    /// LIVE đang Connected mà chưa Lost: hẹn tới mốc Lost (byte cuối +
+    /// 15s). Đã Lost/Reconnecting/LIVE tắt thì không còn mốc này.
+    lost_in: Option<Duration>,
+    /// Poll dự phòng tới hạn (chỉ khi gate đủ điều kiện): còn lại tới
+    /// 10s kể từ lần poll trước.
+    fallback_poll_in: Option<Duration>,
+    /// Cổng tự động 2s tới lượt (mọi tab còn `auto_pending`).
+    auto_retry_in: Option<Duration>,
+    /// Còn tải nền đang bay/hàng đợi: chỉ cần trần nhịp, không có mốc.
+    has_background_work: bool,
+}
+
+/// F5: tính `request_repaint_after` nhỏ nhất từ các mốc kế tiếp hiện có.
+/// Không mốc nào + không việc nền → `None` (không hẹn frame nền; thread
+/// nền tự `request_repaint()` khi có kết quả/sự kiện — xem trace trong
+/// M1-REPORT §49). Trần [`BACKGROUND_WAIT_CEILING`] chỉ khi chưa có
+/// mốc nào mà còn việc nền; có mốc thì mốc luôn thắng trần. Mốc đã
+/// tới (0) vẫn được sàn
+/// [`MIN_REPAINT_DELAY`] để không spin.
+fn next_repaint_delay(w: &WakeInputs) -> Option<Duration> {
+    let mut best: Option<Duration> = None;
+    for d in [
+        w.toast_expires_in,
+        w.lost_in,
+        w.fallback_poll_in,
+        w.auto_retry_in,
+    ] {
+        if let Some(d) = d {
+            best = Some(best.map_or(d, |cur: Duration| cur.min(d)));
+        }
+    }
+    let delay = match best {
+        Some(d) => d,
+        None if w.has_background_work => BACKGROUND_WAIT_CEILING,
+        None => return None,
+    };
+    Some(delay.max(MIN_REPAINT_DELAY))
+}
+
 pub enum Msg {
     Health(Result<HealthResponse, String>),
     Logs { tab: u64, generation: u64, clients: Vec<String>, result: Result<LogListResponse, String> },
-    Facets { tab: u64, generation: u64, result: Result<LogFacets, String> },
+    Facets { tab: u64, generation: u64, signature: String, result: Result<LogFacets, String> },
     Turns { tab: u64, generation: u64, clients: Vec<String>, result: Result<LogTurnListResponse, String> },
     TurnChildren {
         tab: u64,
@@ -140,8 +196,120 @@ struct RequestSelection {
     reload_panel: bool,
 }
 
-/// Giữ khóa của chế độ đang dùng khi hàng không có trên trang này.
-/// Vị trí vượt trang không khớp hàng nào trong vòng vẽ của render_table.
+/// F1 (perffix-a): khoảng hàng cần format/layout/interact trong một frame
+/// — chỉ các hàng giao vùng nhìn thấy của ScrollArea cộng đệm `pad_rows`
+/// hàng mỗi phía. `tops` là tọa độ y của từng hàng theo hệ nội dung cuộn
+/// (gốc 0 ở đầu vùng hàng), `heights` chiều cao từng hàng (nhịp cố định
+/// 26px ở bảng Requests; ở bảng Lượt hàng mở rộng cao hơn và dùng chiều
+/// cao đo được của frame trước). `view_top`/`view_bottom` là khoảng nhìn
+/// thấy theo cùng hệ tọa độ. Hàm thuần, test biên ở `visible_rows_tests`.
+fn visible_rows_before(
+    tops: &[f32],
+    heights: &[f32],
+    view_top: f32,
+    view_bottom: f32,
+    pad_rows: usize,
+) -> std::ops::Range<usize> {
+    let n = tops.len().min(heights.len());
+    if n == 0 {
+        return 0..0;
+    }
+    if !(view_bottom > view_top) || !view_top.is_finite() || !view_bottom.is_finite() {
+        // Viewport chưa có info hợp lệ (frame đầu trước khi layout xong):
+        // vẽ từ đầu trang, frame sau sẽ thu hẹp theo clip thật.
+        return 0..n.min(pad_rows.saturating_mul(2).max(1));
+    }
+    let first = (0..n)
+        .find(|&i| tops[i] + heights[i] > view_top)
+        .unwrap_or(n);
+    let last_excl = (0..n)
+        .find(|&i| tops[i] >= view_bottom)
+        .unwrap_or(n);
+    let start = first.saturating_sub(pad_rows);
+    let end = last_excl.saturating_add(pad_rows).min(n);
+    if start >= end {
+        // Viewport nằm ngoài toàn bộ nội dung (kéo quá cuối khi danh sách
+        // vừa rút ngắn): neo vào cuối trang thay vì khoảng rỗng.
+        return n.saturating_sub(pad_rows)..n;
+    }
+    start..end
+}
+
+/// perffix-b: chiều cao cuộn tổng của bảng nhịp cố định — header/lead
+/// cộng đúng một lần nhịp của từng hàng. Đây là mốc để cursor layout
+/// (spacer đầu + hàng được vẽ + spacer cuối) khớp đúng chiều cao cuộn;
+/// `total_h` ở caller chỉ còn dùng cho rect của painter, không cấp phát.
+fn table_scroll_height(header_h: f32, lead: f32, pitch: f32, row_count: usize) -> f32 {
+    header_h + lead + row_count as f32 * pitch
+}
+
+/// perffix-b: ba phần cấp phát cursor cho một cửa sổ vẽ — spacer trên
+/// (`tops[draw.start]`), các hàng được vẽ, spacer dưới — cộng lại đúng
+/// bằng tổng chiều cao hàng `tops[last] + heights[last]` một lần, ở cả
+/// nhịp cố định lẫn hàng mở rộng cao biến thiên. Hàm thuần, test ở
+/// `visible_rows_tests`.
+fn windowed_scroll_parts(tops: &[f32], heights: &[f32], draw: &std::ops::Range<usize>) -> (f32, f32, f32) {
+    let n = tops.len().min(heights.len());
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let total = tops[n - 1] + heights[n - 1];
+    let start = draw.start.min(n);
+    let end = draw.end.min(n);
+    let top_spacer = tops[start];
+    let drawn = if end > start {
+        tops[end - 1] + heights[end - 1] - tops[start]
+    } else {
+        0.0
+    };
+    let bottom_spacer = if end < n { total - tops[end] } else { 0.0 };
+    (top_spacer, drawn, bottom_spacer)
+}
+
+/// perffix-c: cursor layout của bảng vẽ tay (allocate header + spacer +
+/// mỗi hàng vẽ một nhịp) phải khớp đúng tọa độ painter (hàng i sơn ở
+/// header_h + lead + i*pitch). egui cộng `item_spacing.y` SAU MỖI
+/// allocate; nếu spacing là 6px toàn cục mà không ép về 0 trong
+/// closure, cursor phình thêm (số allocate × 6px), tổng nội dung dài
+/// hơn tọa độ sơn thật, egui cho cuộn quá cuối và cuối bảng thừa vùng
+/// trống (ảnh cuộn-cuối perffix-c trước sửa: ~5 nhịp trống). Hàm thuần
+/// chốt: với spacing_y = 0, điểm cuối cursor ở MỌI cửa sổ vẽ đúng bằng
+/// table_scroll_height; với spacing_y > 0 thì phình đúng phần dư đó.
+fn scroll_cursor_end(
+    header_h: f32,
+    lead: f32,
+    pitch: f32,
+    row_count: usize,
+    draw: &std::ops::Range<usize>,
+    spacing_y: f32,
+) -> f32 {
+    let mut y = (header_h + lead).max(1.0);
+    y += spacing_y; // allocate header/lead (5523: (header_h+lead).max(1.0))
+    if draw.start > 0 {
+        y += draw.start as f32 * pitch;
+        y += spacing_y;
+    }
+    for _ in draw.clone() {
+        y += pitch;
+        y += spacing_y;
+    }
+    if draw.end < row_count {
+        y += (row_count - draw.end) as f32 * pitch;
+        y += spacing_y;
+    }
+    y
+}
+
+/// perffix-b: chiều cao hàng mở rộng cho frame sau CHỈ được cập nhật
+/// từ hàng thật sự đang mở rộng (`measured` = chiều cao đo ở frame
+/// này); hàng thường không có đo lường (`None`) giữ nguyên chiều cao
+/// đã biết. Trước đây mọi hàng vẽ đều ghi đè về nhịp 26px, nên frame
+/// sau `tops[]` thiếu phần cao mở rộng và cửa sổ vẽ có thể cắt hàng
+/// thật ngay sau hàng mở rộng. Hàm thuần, test ở `visible_rows_tests`.
+fn next_expanded_height(previous: f32, measured: Option<f32>, pitch: f32) -> f32 {
+    measured.unwrap_or(previous).max(pitch)
+}
+
 fn resolve_selection(
     mode: SelectionMode,
     items: &[LogRequestItem],
@@ -163,6 +331,201 @@ fn resolve_selection(
                 reload_panel: row.zip(panel_id).is_some_and(|(row, old)| row.request_id != old),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod visible_rows_tests {
+    use super::{
+        next_expanded_height, scroll_cursor_end, table_scroll_height, visible_rows_before,
+        windowed_scroll_parts,
+    };
+
+    /// Hàng cao 26px như bảng Requests: tops = 0, 26, 52, ...
+    fn fixed(n: usize) -> (Vec<f32>, Vec<f32>) {
+        let tops: Vec<f32> = (0..n).map(|i| i as f32 * 26.0).collect();
+        let heights = vec![26.0; n];
+        (tops, heights)
+    }
+
+    #[test]
+    fn empty_list_is_empty_range() {
+        assert_eq!(visible_rows_before(&[], &[], 0.0, 260.0, 2), 0..0);
+        assert_eq!(visible_rows_before(&[], &[], 0.0, 0.0, 2), 0..0);
+    }
+
+    #[test]
+    fn whole_page_visible_renders_all_rows() {
+        let (tops, heights) = fixed(5);
+        assert_eq!(visible_rows_before(&tops, &heights, 0.0, 10_000.0, 2), 0..5);
+    }
+
+    #[test]
+    fn mid_scroll_windows_around_clip_with_two_row_pad() {
+        let (tops, heights) = fixed(100);
+        // Viewport 260px ở giữa: hàng 10..20 nằm trong khung nhìn.
+        let r = visible_rows_before(&tops, &heights, 260.0, 520.0, 2);
+        assert_eq!(r, 8..22);
+    }
+
+    #[test]
+    fn partial_row_at_edges_counts_as_visible() {
+        let (tops, heights) = fixed(100);
+        // Clip cắt đúng giữa hàng 5 (130..156) và hàng 15 (390..416).
+        let r = visible_rows_before(&tops, &heights, 143.0, 403.0, 2);
+        assert_eq!(r, 3..18);
+    }
+
+    #[test]
+    fn clamps_at_top_and_bottom() {
+        let (tops, heights) = fixed(100);
+        assert_eq!(
+            visible_rows_before(&tops, &heights, 0.0, 260.0, 2),
+            0..12,
+            "đầu trang: không đệm âm"
+        );
+        assert_eq!(
+            visible_rows_before(&tops, &heights, 2340.0, 2600.0, 2),
+            88..100,
+            "cuối trang: không vượt len"
+        );
+    }
+
+    #[test]
+    fn viewport_beyond_end_anchors_to_last_rows() {
+        let (tops, heights) = fixed(10);
+        assert_eq!(
+            visible_rows_before(&tops, &heights, 5000.0, 6000.0, 2),
+            8..10
+        );
+    }
+
+    #[test]
+    fn invalid_viewport_falls_back_to_page_top() {
+        let (tops, heights) = fixed(100);
+        assert_eq!(visible_rows_before(&tops, &heights, 0.0, 0.0, 2), 0..4);
+        assert_eq!(
+            visible_rows_before(&tops, &heights, f32::NAN, 260.0, 2),
+            0..4
+        );
+    }
+
+    #[test]
+    fn variable_height_expanded_row_stays_windowed() {
+        // Hàng 3 cao 120px (đang mở rộng), các hàng còn lại 26px.
+        let mut tops = Vec::new();
+        let mut heights = vec![26.0; 20];
+        heights[3] = 120.0;
+        let mut y = 0.0;
+        for h in &heights {
+            tops.push(y);
+            y += h;
+        }
+        // Viewport ngay dưới vùng mở rộng: hàng 4 (y=198..224) là đầu khung.
+        let r = visible_rows_before(&tops, &heights, 198.0, 260.0, 2);
+        assert_eq!(r, 2..9);
+        // Viewport chắn ngang vùng mở rộng: vẫn thấy hàng 3.
+        let r2 = visible_rows_before(&tops, &heights, 100.0, 150.0, 2);
+        assert!(r2.contains(&3), "hàng mở rộng phải nằm trong khoảng vẽ");
+    }
+
+    #[test]
+    fn mismatch_lengths_uses_shorter_side() {
+        assert_eq!(
+            visible_rows_before(&[0.0; 5], &[26.0; 3], 0.0, 1000.0, 2),
+            0..3
+        );
+    }
+
+    #[test]
+    fn scroll_height_counts_rows_exactly_once() {
+        // Bảng Requests: header 22 + lead 1 + 100 hàng nhịp 26.
+        assert_eq!(table_scroll_height(22.0, 1.0, 26.0, 100), 22.0 + 1.0 + 2600.0);
+        // Mini: không header/lead, tối đa 3 hàng.
+        assert_eq!(table_scroll_height(0.0, 0.0, 26.0, 3), 78.0);
+        assert_eq!(table_scroll_height(22.0, 1.0, 26.0, 0), 23.0);
+    }
+
+    #[test]
+    fn windowed_parts_sum_to_total_height_once() {
+        let (tops, heights) = fixed(100);
+        for draw in [0..12, 45..74, 88..100, 0..100, 50..50] {
+            let (top_sp, drawn, bot_sp) = windowed_scroll_parts(&tops, &heights, &draw);
+            assert_eq!(
+                top_sp + drawn + bot_sp,
+                100.0 * 26.0,
+                "draw {draw:?}: spacer + hàng vẽ phải bằng tổng chiều cao đúng một lần"
+            );
+        }
+        // Cuộn giữa (45..74): spacer trên = 45*26, hàng vẽ = 29*26,
+        // spacer dưới = 26*26 — không cộng thêm khối total_h lần nữa.
+        let (top_sp, drawn, bot_sp) = windowed_scroll_parts(&tops, &heights, &(45..74));
+        assert_eq!((top_sp, drawn, bot_sp), (45.0 * 26.0, 29.0 * 26.0, 26.0 * 26.0));
+    }
+
+    #[test]
+    fn windowed_parts_cover_expanded_row_and_following_row() {
+        // ISSUE 2: hàng 3 mở rộng 120px; hàng 4 ngay sau nó phải nằm
+        // trong phần hàng vẽ khi viewport nhìn thấy nó — tops frame sau
+        // phải cộng đủ 120px chứ không 26px.
+        let mut heights = vec![26.0; 20];
+        heights[3] = 120.0;
+        let mut tops = Vec::new();
+        let mut y = 0.0;
+        for h in &heights {
+            tops.push(y);
+            y += h;
+        }
+        let total: f32 = heights.iter().sum();
+        // Viewport 198..260 thấy hàng 4 (198..224) và hàng 5 (224..250).
+        let draw = visible_rows_before(&tops, &heights, 198.0, 260.0, 2);
+        assert!(draw.contains(&4), "hàng ngay sau hàng mở rộng phải được vẽ");
+        let (top_sp, drawn, bot_sp) = windowed_scroll_parts(&tops, &heights, &draw);
+        assert_eq!(top_sp + drawn + bot_sp, total);
+        // Hàng mở rộng trong khoảng vẽ: phần hàng vẽ tính đủ 120px.
+        let draw2 = visible_rows_before(&tops, &heights, 0.0, 260.0, 2);
+        let (_, drawn2, _) = windowed_scroll_parts(&tops, &heights, &draw2);
+        assert_eq!(drawn2, tops[draw2.end - 1] + heights[draw2.end - 1]);
+    }
+
+    #[test]
+    fn expanded_height_only_updated_by_expanded_row() {
+        // Hàng mở rộng đo 120px -> frame sau giữ 120px.
+        assert_eq!(next_expanded_height(26.0, Some(120.0), 26.0), 120.0);
+        // Hàng thường vẽ sau đó (không có đo lường) KHÔNG được ghi đè
+        // về 26px — đây là lỗi ISSUE 2 của perffix-a.
+        assert_eq!(next_expanded_height(120.0, None, 26.0), 120.0);
+        // Không bao giờ thấp hơn nhịp tối thiểu.
+        assert_eq!(next_expanded_height(120.0, Some(10.0), 26.0), 26.0);
+        assert_eq!(next_expanded_height(f32::NAN, None, 26.0), 26.0);
+    }
+
+    #[test]
+    fn cursor_end_equals_scroll_height_at_zero_spacing() {
+        // perffix-c: closure bang Requests ep item_spacing.y = 0 nen cursor
+        // phai dung bang table_scroll_height o MOI cua so ve. Voi spacing
+        // 6px toan cuc (khong ep) cursor phinh dung so allocate x 6px: cua
+        // so cuoi 78..100 co 1 (header) + 1 (spacer tren) + 22 (hang) = 24
+        // lan allocate -> +144px phantom -> cuon qua cuoi that ~5.5 nhip.
+        let total = table_scroll_height(22.0, 1.0, 26.0, 100);
+        for draw in [0..25, 51..82, 78..100, 0..100, 90..100] {
+            assert_eq!(
+                scroll_cursor_end(22.0, 1.0, 26.0, 100, &draw, 0.0),
+                total,
+                "draw {draw:?}: cursor phai khop tong chieu cao dung mot lan"
+            );
+        }
+        // Mini: khong header/lead (allocate van (0+0).max(1) = 1px), toi da 3 hang.
+        assert_eq!(scroll_cursor_end(0.0, 0.0, 26.0, 3, &(0..3), 0.0), 79.0);
+        // Phan du phantom khi spacing_y = 6 (mo hinh truoc sua).
+        assert_eq!(
+            scroll_cursor_end(22.0, 1.0, 26.0, 100, &(78..100), 6.0) - total,
+            144.0
+        );
+        assert_eq!(
+            scroll_cursor_end(22.0, 1.0, 26.0, 100, &(0..25), 6.0) - total,
+            162.0
+        );
     }
 }
 
@@ -271,12 +634,205 @@ mod client_tests {
 }
 
 #[cfg(test)]
+mod f5_wake_tests {
+    use super::{next_repaint_delay, WakeInputs, BACKGROUND_WAIT_CEILING, MIN_REPAINT_DELAY};
+    use std::time::Duration;
+
+    fn none() -> WakeInputs {
+        WakeInputs {
+            toast_expires_in: None,
+            lost_in: None,
+            fallback_poll_in: None,
+            auto_retry_in: None,
+            has_background_work: false,
+        }
+    }
+
+    #[test]
+    fn f5_no_milestone_no_background_means_no_wake() {
+        assert_eq!(next_repaint_delay(&none()), None);
+    }
+
+    #[test]
+    fn f5_toast_expiry_lost_and_poll_milestones() {
+        assert_eq!(
+            next_repaint_delay(&WakeInputs { toast_expires_in: Some(Duration::from_secs(3)), ..none() }),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            next_repaint_delay(&WakeInputs { lost_in: Some(Duration::from_secs(7)), ..none() }),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            next_repaint_delay(&WakeInputs { fallback_poll_in: Some(Duration::from_secs(4)), ..none() }),
+            Some(Duration::from_secs(4))
+        );
+    }
+
+    #[test]
+    fn f5_earliest_milestone_wins_and_background_ceiling_floors() {
+        let w = WakeInputs {
+            toast_expires_in: Some(Duration::from_secs(9)),
+            lost_in: Some(Duration::from_secs(2)),
+            fallback_poll_in: Some(Duration::from_secs(6)),
+            auto_retry_in: Some(Duration::from_millis(400)),
+            has_background_work: true,
+        };
+        assert_eq!(next_repaint_delay(&w), Some(Duration::from_millis(400)));
+        // Chưa có mốc nào mà còn việc nền → trần 500ms; có mốc thì mốc thắng trần (kể cả xa hơn 500ms).
+        assert_eq!(
+            next_repaint_delay(&WakeInputs { has_background_work: true, ..none() }),
+            Some(BACKGROUND_WAIT_CEILING)
+        );
+        // Mốc đã tới (0) vẫn được sàn — không spin.
+        assert_eq!(
+            next_repaint_delay(&WakeInputs { toast_expires_in: Some(Duration::ZERO), ..none() }),
+            Some(MIN_REPAINT_DELAY)
+        );
+    }
+}
+
+#[cfg(test)]
 mod tab_live_tests {
     use super::{
-        auto_load_decision, load_decision, Duration, GateDecision, Instant, LoadKind,
-        LiveAction, LogRequestItem, LogTurnItem, ReconnectSignal, ReconnectTracker,
-        RequestLoggedEvent, Tab, ViewMode, MAX_CONCURRENT_LOADS,
+        auto_load_decision, facets_should_fetch, load_decision, Duration, GateDecision, Instant,
+        LoadKind, LiveAction, LogFacets, LogRequestItem, LogTurnItem, ReconnectSignal,
+        ReconnectTracker, RequestLoggedEvent, Tab, ViewMode, FACETS_TTL,
+        MAX_CONCURRENT_LOADS,
     };
+
+    #[test]
+    fn f4_facets_fetch_decision_signature_manual_ttl_missing() {
+        // Tải tay luôn fetch, kể cả cùng chữ ký trong TTL.
+        assert!(facets_should_fetch(
+            LoadKind::Manual,
+            true,
+            true,
+            Some(Duration::from_secs(1)),
+            FACETS_TTL
+        ));
+        // Chưa có facets -> lần tải Requests đầu tiên luôn fetch.
+        assert!(facets_should_fetch(
+            LoadKind::Auto,
+            false,
+            true,
+            Some(Duration::from_secs(1)),
+            FACETS_TTL
+        ));
+        assert!(facets_should_fetch(
+            LoadKind::Background,
+            false,
+            false,
+            None,
+            FACETS_TTL
+        ));
+        // Chữ ký đổi -> fetch (Auto lẫn Background).
+        assert!(facets_should_fetch(
+            LoadKind::Auto,
+            true,
+            false,
+            Some(Duration::from_secs(1)),
+            FACETS_TTL
+        ));
+        assert!(facets_should_fetch(
+            LoadKind::Background,
+            true,
+            false,
+            Some(Duration::from_secs(1)),
+            FACETS_TTL
+        ));
+        // Cùng chữ ký trong TTL + Auto/Background -> bỏ GET.
+        assert!(!facets_should_fetch(
+            LoadKind::Auto,
+            true,
+            true,
+            Some(Duration::from_secs(1)),
+            FACETS_TTL
+        ));
+        assert!(!facets_should_fetch(
+            LoadKind::Background,
+            true,
+            true,
+            Some(FACETS_TTL - Duration::from_secs(1)),
+            FACETS_TTL
+        ));
+        // Quá TTL (hoặc đúng mốc TTL) -> fetch lại.
+        assert!(facets_should_fetch(
+            LoadKind::Auto,
+            true,
+            true,
+            Some(FACETS_TTL),
+            FACETS_TTL
+        ));
+        assert!(facets_should_fetch(
+            LoadKind::Background,
+            true,
+            true,
+            Some(FACETS_TTL + Duration::from_secs(5)),
+            FACETS_TTL
+        ));
+        // Thiếu mốc thành công -> fetch (không được dùng cache mù).
+        assert!(facets_should_fetch(
+            LoadKind::Auto,
+            true,
+            true,
+            None,
+            FACETS_TTL
+        ));
+    }
+
+    #[test]
+    fn f4_facets_record_only_on_matching_success_and_keep_on_error() {
+        let t0 = Instant::now();
+        let mut tab = Tab::blank(1);
+        let sig = tab.facets_signature_now();
+        tab.q = "abc".into();
+        let sig_q = tab.facets_signature_now();
+        assert_ne!(sig, sig_q);
+        // Outcome/client/triage/trang đổi không đổi chữ ký (trace mục 1).
+        tab.outcome = "final_error".into();
+        tab.client_ids = vec!["c1".into(), "c2".into()];
+        tab.triage = [true, true, false, false, false, true, true];
+        tab.page = 9;
+        assert_eq!(tab.facets_signature_now(), sig_q);
+        // Chưa có pending -> kết quả thành công bị bỏ qua.
+        tab.record_facets_ok(&sig_q, LogFacets::default(), t0);
+        assert!(tab.facets.is_none());
+        // Pending đúng chữ ký -> ghi facets + chữ ký + mốc thành công.
+        tab.facets_pending_signature = Some(sig_q.clone());
+        let mut fresh = LogFacets::default();
+        fresh.total = 42;
+        tab.record_facets_ok(&sig_q, fresh, t0);
+        assert_eq!(tab.facets.as_ref().map(|f| f.total), Some(42));
+        assert_eq!(tab.facets_signature.as_deref(), Some(sig_q.as_str()));
+        assert_eq!(tab.facets_fetched_at, Some(t0));
+        assert!(tab.facets_pending_signature.is_none());
+        // Lỗi lần sau: giữ nguyên facets/chữ ký/mốc cũ, chỉ bỏ pending.
+        tab.facets_pending_signature = Some(sig_q.clone());
+        tab.record_facets_err(&sig_q);
+        assert_eq!(tab.facets.as_ref().map(|f| f.total), Some(42));
+        assert_eq!(tab.facets_signature.as_deref(), Some(sig_q.as_str()));
+        assert_eq!(tab.facets_fetched_at, Some(t0));
+        assert!(tab.facets_pending_signature.is_none());
+        // Facets cho chữ ký cũ không ghi đè số đếm của chữ ký mới:
+        // đổi q (đổi chữ ký hiện hành) rồi trả facets của chữ ký cũ.
+        tab.q = "khac".into();
+        let sig_new = tab.facets_signature_now();
+        tab.facets_pending_signature = Some(sig_q.clone());
+        let mut stale = LogFacets::default();
+        stale.total = 7;
+        tab.record_facets_ok(&sig_q, stale, t0 + Duration::from_secs(3));
+        assert_eq!(tab.facets.as_ref().map(|f| f.total), Some(42));
+        assert_eq!(tab.facets_signature.as_deref(), Some(sig_q.as_str()));
+        assert_eq!(tab.facets_fetched_at, Some(t0));
+        // Và pending mới đúng chữ ký hiện hành mới được ghi.
+        tab.facets_pending_signature = Some(sig_new.clone());
+        let mut newer = LogFacets::default();
+        newer.total = 100;
+        tab.record_facets_ok(&sig_new, newer, t0 + Duration::from_secs(4));
+        assert_eq!(tab.facets.as_ref().map(|f| f.total), Some(100));
+        assert_eq!(tab.facets_signature.as_deref(), Some(sig_new.as_str()));
+    }
 
     fn event(outcome: &str, client: &str) -> RequestLoggedEvent {
         RequestLoggedEvent {
@@ -583,7 +1139,7 @@ mod tab_live_tests {
         let mut tab = Tab::blank(1);
         seed_tab(&mut tab, 3);
         let ev = full_event("req-new");
-        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Insert);
+        assert!(matches!(tab.live_action(&ev, true, true, false), LiveAction::Insert(_)));
         assert!(tab.try_insert_live(&ev, 3));
         assert_eq!(tab.items.len(), 3, "cắt đuôi theo page_size");
         assert_eq!(tab.items[0].request_id, "req-new");
@@ -751,7 +1307,7 @@ mod tab_live_tests {
         assert!(!tab.loading);
         for i in 0..20 {
             let ev = full_event(&format!("req-sseinsb-clean-{i}"));
-            assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Insert);
+            assert!(matches!(tab.live_action(&ev, true, true, false), LiveAction::Insert(_)));
             assert!(tab.try_insert_live(&ev, 50));
         }
         assert_eq!(tab.items.len(), 25);
@@ -850,7 +1406,7 @@ mod tab_live_tests {
         ev.request = Some(bundle_request_row("req-bundle"));
         ev.prompt = Some(bundle_prompt_row());
         assert!(ev.has_bundle());
-        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Insert);
+        assert!(matches!(tab.live_action(&ev, true, true, false), LiveAction::Insert(_)));
         assert!(tab.try_insert_live(&ev, 3));
         assert_eq!(tab.items[0].input_tokens, 48_200, "tokens lay tu bundle request");
         assert_eq!(tab.items[0].cache_pct, Some(75.0));
@@ -880,7 +1436,7 @@ mod tab_live_tests {
             prompt: Some(bundle_prompt_row()),
             ..Default::default()
         };
-        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Insert);
+        assert!(matches!(tab.live_action(&ev, true, true, false), LiveAction::Insert(_)));
         assert!(tab.try_insert_live_turn(&ev, 50));
         assert_eq!(tab.turns[0].session_id, "sess-1");
         assert_eq!(tab.turns[0].request_count, 3);
@@ -907,6 +1463,153 @@ mod tab_live_tests {
         let mut req_tab = Tab::blank(1);
         seed_tab(&mut req_tab, 3);
         assert_eq!(req_tab.live_action(&ev, true, true, false), LiveAction::Reload);
+    }
+
+    #[test]
+    fn f3_live_insert_builds_row_once_and_gates_before_build() {
+        // Buoc 1: row dung mot lan o kiem-tra-roi-chen, mang thang
+        // sang buoc chen (Insert(built) -> insert_built_row_live).
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        let ev = full_event("req-f3-new");
+        let action = tab.live_action(&ev, true, true, false);
+        let built = match action {
+            LiveAction::Insert(b) => b,
+            other => panic!("mong doi Insert, thay {other:?}"),
+        };
+        assert!(tab.insert_built_row_live(built, 3));
+        assert_eq!(tab.items[0].request_id, "req-f3-new");
+        assert_eq!(tab.items[0].input_tokens, 48_200);
+        assert_eq!(tab.total, 4);
+        assert!(tab.seen_page_ids.contains("req-f3-new"));
+        // Trung: Insert khong con duoc tao (gate trung truoc to_row).
+        assert_eq!(tab.live_action(&ev, true, true, false), LiveAction::Reload);
+        assert!(!tab.try_insert_live(&ev, 3));
+        // Payload khong du ve dong nhung trung id van bi chan boi
+        // gate trung truoc khi dung row.
+        let mut dup_thin = full_event("req-f3-new");
+        dup_thin.timestamp = None;
+        dup_thin.input_tokens = None;
+        dup_thin.output_tokens = None;
+        dup_thin.cached_tokens = None;
+        dup_thin.total_tokens = None;
+        assert!(!tab.try_insert_live(&dup_thin, 3));
+        assert_eq!(tab.live_action(&dup_thin, true, true, false), LiveAction::Reload);
+        // Filter khong khop: gate phang chan truoc khi dung row;
+        // live_action ve Reload nhu cu (khong Insert).
+        let mut tab2 = Tab::blank(1);
+        seed_tab(&mut tab2, 3);
+        tab2.outcome = "final_error".into();
+        let ok_ev = full_event("req-f3-mismatch");
+        assert!(!tab2.flat_filter_for_insert(&ok_ev));
+        assert_eq!(tab2.live_action(&ok_ev, true, true, false), LiveAction::Reload);
+        assert!(!tab2.try_insert_live(&ok_ev, 3));
+        // Duong Luot cung mau: gate trung (session, turn) truoc
+        // to_turn_row; Insert mang row da dung.
+        let mut ttab = Tab::blank(1);
+        ttab.mode = ViewMode::Turns;
+        ttab.loaded_once = true;
+        ttab.turns = vec![LogTurnItem {
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            ..Default::default()
+        }];
+        ttab.turns_total = 1;
+        let tev = RequestLoggedEvent {
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            client_id: "claude-code".into(),
+            outcome_category: "success".into(),
+            prompt: Some(bundle_prompt_row()),
+            ..Default::default()
+        };
+        assert!(!ttab.try_insert_live_turn(&tev, 50), "trung (session,turn) chan truoc khi dung row");
+        assert_eq!(ttab.live_action(&tev, true, true, false), LiveAction::Reload);
+        let mut ttab2 = Tab::blank(1);
+        ttab2.mode = ViewMode::Turns;
+        ttab2.loaded_once = true;
+        let action2 = ttab2.live_action(&tev, true, true, false);
+        let built2 = match action2 {
+            LiveAction::Insert(b) => b,
+            other => panic!("mong doi Insert luot, thay {other:?}"),
+        };
+        assert!(ttab2.insert_built_row_live(built2, 50));
+        assert_eq!(ttab2.turns[0].request_count, 3);
+        assert_eq!(ttab2.turns_total, 1);
+    }
+
+    #[test]
+    fn f3_flat_gates_match_full_row_verdicts_on_swept_vectors() {
+        // Chot tuong duong gate phang vs ban day du tren row dung:
+        // moi vector phai cho CUNG ket luan chan/qua-o-buoc-cuoi.
+        // (Ban day du co them nguon bundle-flat-fill ma phang da
+        // chuan hoa da gom; vector bundle-request o duoi kiem dung
+        // nhanh request_type/error_class qua bundle.)
+        let mut tab = Tab::blank(1);
+        seed_tab(&mut tab, 3);
+        let base = full_event("req-sweep");
+        let mut cases: Vec<RequestLoggedEvent> = vec![
+            base.clone(),
+            { let mut e = base.clone(); e.outcome_category = "final_error".into(); e },
+            { let mut e = base.clone(); e.client_id = "other".into(); e },
+            { let mut e = base.clone(); e.leg_id = "Z-9".into(); e.path_summary = "Z-9 -> B-1".into(); e },
+            { let mut e = base.clone(); e.request_type = "OTHER".into(); e },
+            { let mut e = base.clone(); e.final_error_class = Some("5xx".into()); e },
+            { let mut e = base.clone(); e.cached_tokens = Some(0); e },
+            { let mut e = base.clone(); e.warning_count = Some(2); e },
+            { let mut e = base.clone(); e.status_code = 499; e },
+            { let mut e = base.clone(); e.request = Some(bundle_request_row("req-sweep")); e },
+        ];
+        let filters: Vec<(String, Vec<String>, String, String, String, [bool; 7])> = vec![
+            ("".into(), vec![], "".into(), "".into(), "".into(), [false; 7]),
+            ("200".into(), vec![], "".into(), "".into(), "".into(), [false; 7]),
+            ("final_error".into(), vec![], "".into(), "".into(), "".into(), [false; 7]),
+            ("gate_blocked_only".into(), vec![], "".into(), "".into(), "".into(), [false; 7]),
+            ("".into(), vec!["claude-code".into()], "".into(), "".into(), "".into(), [false; 7]),
+            ("".into(), vec!["other".into()], "".into(), "".into(), "".into(), [false; 7]),
+            ("".into(), vec![], "A-1".into(), "".into(), "".into(), [false; 7]),
+            ("".into(), vec![], "Z-9".into(), "".into(), "".into(), [false; 7]),
+            ("".into(), vec![], "".into(), "TEXT_TOOL".into(), "".into(), [false; 7]),
+            ("".into(), vec![], "".into(), "OTHER".into(), "".into(), [false; 7]),
+            ("".into(), vec![], "".into(), "".into(), "5xx".into(), [false; 7]),
+            ("".into(), vec![], "".into(), "".into(), "".into(), [true, false, false, false, false, false, false]),
+            ("".into(), vec![], "".into(), "".into(), "".into(), [false, true, false, false, false, false, false]),
+            ("".into(), vec![], "".into(), "".into(), "".into(), [false, false, true, false, false, false, false]),
+            ("".into(), vec![], "".into(), "".into(), "".into(), [false, false, false, true, false, false, false]),
+            ("".into(), vec![], "".into(), "".into(), "".into(), [false, false, false, false, false, true, false]),
+            ("".into(), vec![], "".into(), "".into(), "".into(), [false, false, false, false, false, false, true]),
+        ];
+        let mut checked = 0usize;
+        for (outcome, clients, leg, rtype, eclass, triage) in &filters {
+            tab.outcome = outcome.clone();
+            tab.client_ids = clients.clone();
+            tab.leg_id = leg.clone();
+            tab.request_type = rtype.clone();
+            tab.error_class = eclass.clone();
+            tab.triage = *triage;
+            tab.q.clear();
+            tab.cache_status.clear();
+            tab.tag_filter.clear();
+            for ev in &cases {
+                let flat = tab.flat_filter_for_insert(ev);
+                let row = ev.to_row().expect("vector phai dung duoc dong");
+                let full = tab.matches_filter_for_insert(ev, &row);
+                // Gate phang chi duoc chan som (false) khi ban day
+                // du cung chan; khi phang cho qua thi ban day du
+                // van quyet dinh (co the chan o buoc cuoi).
+                assert!(!flat || true, "phang qua khong bao dam day du");
+                assert!(flat || !full,
+                    "LECH gate: flat chan nhung full cho qua (outcome={outcome} leg={leg} rtype={rtype} eclass={eclass} triage={triage:?} ev.request_type={} ev.leg={} ev.ec={:?} ev.cached={:?} ev.status={})",
+                    ev.request_type, ev.leg_id, ev.final_error_class, ev.cached_tokens, ev.status_code);
+                // Tuong duong dung khi payload da chuan hoa (row
+                // chi dien truong trong tu phang): chan o phang
+                // phai la chan o day du va nguoc lai.
+                assert_eq!(flat, full,
+                    "gate phang/full lech ket luan (outcome={outcome} leg={leg} rtype={rtype} eclass={eclass} triage={triage:?})");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, filters.len() * cases.len());
     }
 }
 
@@ -964,6 +1667,15 @@ pub struct Tab {
     // cờ triage (theo thứ tự TRIAGE_CHIPS)
     triage: [bool; 7],
     facets: Option<LogFacets>,
+    /// perffix-e F4: chữ ký của `facets` đang hiển thị + mốc lấy thành
+    /// công gần nhất. Chỉ cập nhật khi GET facets thành công cho đúng
+    /// chữ ký đó; lỗi giữ nguyên cả hai (lần đủ điều kiện sau thử lại).
+    facets_signature: Option<String>,
+    facets_fetched_at: Option<Instant>,
+    /// Chữ ký đang chờ kết quả facets của lần tải hiện tại (generation
+    /// đã lọc ở handler); Ok khớp thì ghi cache, Err thì bỏ chờ mà
+    /// không cập nhật mốc thành công.
+    facets_pending_signature: Option<String>,
     // dữ liệu requests
     page: i64,
     total: i64,
@@ -1009,6 +1721,14 @@ pub struct Tab {
     /// ngược về hàng đó mãi — chủ báo 2026-12-10 16:12 "cuộn xuống
     /// 1 lúc chương trình tự cuộn lại lên đầu, ko xem đc row dưới".
     reveal_selected: bool,
+    /// perffix-a F1: số hàng được format/layout/interact ở frame vẽ gần
+    /// nhất (để đo trước/sau và DEBUG). Chỉ dùng cho quan sát, không
+    /// đổi hành vi.
+    rows_formatted_last_frame: usize,
+    /// perffix-a F1: chiều cao trọn hàng Lượt đang mở rộng đo được ở
+    /// frame trước (kể cả vùng request con). Dùng để tính khoảng hàng
+    /// nhìn thấy trước khi vẽ; 26.0 khi chưa từng đo/chưa mở rộng.
+    turn_expanded_height: f32,
     /// v0.1.13: id các request ở trang 1 của lần tải trước — nền cho cơ
     /// chế toast dự phòng theo DIFF lần tải (xem feed_toast).
     seen_page_ids: std::collections::HashSet<String>,
@@ -1018,7 +1738,7 @@ pub struct Tab {
 
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(10);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum LiveAction {
     Ignore,
     Pill,
@@ -1026,8 +1746,18 @@ enum LiveAction {
     MarkDirty,
     /// sseins-a: payload đủ vẽ dòng và khớp tab đang mở ở trang 1 —
     /// chèn dòng tại chỗ, KHÔNG gọi API (đường throttle là fallback
-    /// cho payload thiếu trường).
-    Insert,
+    /// cho payload thiếu trường). F3: mang theo row ĐÃ DỰNG trong lần
+    /// kiểm tra (trước đây `insertable_live` dựng rồi bỏ, lần chèn
+    /// dựng lại) — row dựng tối đa 1 lần/event/tab đủ điều kiện.
+    Insert(BuiltRow),
+}
+
+/// F3: row đã dựng sẵn bởi bước kiểm-tra-rồi-chèn, mang sang bước
+/// chèn để không dựng lại lần hai.
+#[derive(Debug, PartialEq)]
+enum BuiltRow {
+    Request(LogRequestItem),
+    Turn(LogTurnItem),
 }
 
 /// throttle-a: khoảng giãn tối thiểu giữa hai lần tải lại TỰ ĐỘNG của cùng
@@ -1039,6 +1769,37 @@ const AUTO_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 /// bảng). Chọn 2: một tải tab đang xem + một tải nền/tải tay kế tiếp; quá
 /// trần thì xếp hàng gộp theo tab, lần mới nhất thắng khi tới lượt.
 const MAX_CONCURRENT_LOADS: usize = 2;
+
+/// perffix-e F4: thời gian cache facets ngắn — tải Auto/Background cùng
+/// chữ ký trong cửa sổ này bỏ qua GET facets và giữ số đếm đang hiển
+/// thị (số đếm chip có thể cũ tối đa đúng TTL này, đúng đánh đổi audit).
+const FACETS_TTL: Duration = Duration::from_secs(20);
+
+/// Quyết định fetch facets thuần (test được không cần UI/thread):
+/// tải tay luôn fetch; chưa có facets/chữ ký đổi/quá TTL thì fetch;
+/// Auto/Background cùng chữ ký, còn facets và trong TTL thì bỏ.
+fn facets_should_fetch(
+    kind: LoadKind,
+    has_facets: bool,
+    signature_matches: bool,
+    age: Option<Duration>,
+    ttl: Duration,
+) -> bool {
+    if kind == LoadKind::Manual {
+        return true;
+    }
+    if !has_facets || !signature_matches {
+        return true;
+    }
+    match age {
+        Some(age) if age < ttl => false,
+        _ => true,
+    }
+}
+
+fn mode_is_requests(mode: ViewMode) -> bool {
+    mode == ViewMode::Requests
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadKind {
@@ -1168,12 +1929,11 @@ impl ReconnectTracker {
 impl Tab {
     // Payload SSE có thể thiếu trường. Chỉ loại khi chắc chắn không khớp.
     fn may_match(&self, item: &RequestLoggedEvent) -> bool {
-        let client_id = item.effective_client_id();
-        if !client_id.is_empty() && !self.matches_client(&client_id) {
+        let client_id = &*item.effective_client_id();
+        if !client_id.is_empty() && !self.matches_client(client_id) {
             return false;
         }
-        let outcome_owned = item.effective_outcome();
-        let outcome = outcome_owned.as_str();
+        let outcome = &*item.effective_outcome();
         if !matches!(outcome, "success" | "recovered" | "final_error" | "gate_blocked_all") {
             return true;
         }
@@ -1209,8 +1969,7 @@ impl Tab {
             return false;
         }
         // outcome (cùng luật alias với may_match, nhưng ở đây phải chắc chắn)
-        let outcome_owned = item.effective_outcome();
-        let outcome = outcome_owned.as_str();
+        let outcome = &*item.effective_outcome();
         match self.outcome.as_str() {
             "" => {}
             "200" => {
@@ -1231,8 +1990,8 @@ impl Tab {
             _ => {}
         }
         // tập client
-        let client_id = item.effective_client_id();
-        if !self.matches_client(&client_id) {
+        let client_id = &*item.effective_client_id();
+        if !self.matches_client(client_id) {
             return false;
         }
         // leg: khớp leg_id hoặc một đoạn (split "->"/"|") của path_summary
@@ -1248,7 +2007,7 @@ impl Tab {
             let token_hit = item_path
                 .split(|c: char| c.is_whitespace() || c == '>' || c == '(' || c == ')' || c == '|')
                 .any(|t| t.trim_matches('-') == leg);
-            let item_leg = item.effective_leg_id();
+            let item_leg = &*item.effective_leg_id();
             if item_leg.trim() != leg && !in_path && !token_hit {
                 return false;
             }
@@ -1329,12 +2088,25 @@ impl Tab {
     /// ở vòng vẽ; FixedPos giữ nguyên số vị trí (hành vi hiện hành khi
     /// server chèn dòng mới ở đầu trang) và panel đang mở không đổi id.
     fn try_insert_live(&mut self, ev: &RequestLoggedEvent, page_size: i64) -> bool {
-        let Some(row) = ev.to_row() else {
-            return false;
-        };
+        // F3: gate rẻ trước to_row() — page/mode (so giá trị), trùng
+        // request_id (so chuỗi tham chiếu) và predicate filter-khớp
+        // không-cần-row chạy trước khi dựng row; tập điều kiện chèn
+        // giữ nguyên (matches_filter_for_insert vẫn xét trên row đã
+        // dựng khi thật sự chèn).
         if self.page != 1 || self.mode != ViewMode::Requests {
             return false;
         }
+        if !ev.request_id.is_empty()
+            && self.items.iter().any(|r| r.request_id == ev.request_id)
+        {
+            return false;
+        }
+        if !self.flat_filter_for_insert(ev) {
+            return false;
+        }
+        let Some(row) = ev.to_row() else {
+            return false;
+        };
         if self.items.iter().any(|r| r.request_id == row.request_id) {
             return false;
         }
@@ -1347,6 +2119,219 @@ impl Tab {
         self.total += 1;
         // giữ seen_page_ids nhất quán cho diff-toast dự phòng
         self.seen_page_ids.insert(ev.request_id.clone());
+        true
+    }
+
+    /// F3: mọi điều kiện `matches_filter_for_insert` kiểm được từ
+    /// payload phẳng (đã `normalize_with_bundle`) mà không cần row
+    /// dựng — outcome/client/leg/request_type/triage chứa/chắc chắn.
+    /// Chỉ nhanh-chặn (false ở đây chắc chắn false ở bản đầy đủ);
+    /// true ở đây KHÔNG khẳng định khớp, bản đầy đủ trên row vẫn xét.
+    /// Mọi giá trị đọc đúng như bản đầy đủ khi payload đã chuẩn hoá
+    /// (row dựng chỉ điền trường trống từ phẳng).
+    fn flat_filter_for_insert(&self, item: &RequestLoggedEvent) -> bool {
+        if self.page != 1 || !self.q.trim().is_empty() {
+            return false;
+        }
+        let outcome = &*item.effective_outcome();
+        match self.outcome.as_str() {
+            "" => {}
+            "200" => {
+                if !(outcome == "success" || item.status_code == 200) {
+                    return false;
+                }
+            }
+            "gate_blocked_only" => {
+                if outcome != "gate_blocked_all" {
+                    return false;
+                }
+            }
+            "recovered" | "final_error" => {
+                if outcome != self.outcome.as_str() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if !self.matches_client(&item.effective_client_id()) {
+            return false;
+        }
+        if !self.leg_id.trim().is_empty() {
+            let leg = self.leg_id.trim();
+            let item_leg = &*item.effective_leg_id();
+            let seg_hit = |seg: &str| seg.trim().trim_matches(|c: char| c == ' ' || c == '(' || c == ')') == leg;
+            let in_path = item.path_summary.split(['-', '>'])
+                .collect::<Vec<_>>().join("-").split("->")
+                .flat_map(|seg| seg.split('|'))
+                .any(seg_hit);
+            let token_hit = item.path_summary
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '(' || c == ')' || c == '|')
+                .any(|t| t.trim_matches('-') == leg);
+            if item_leg.trim() != leg && !in_path && !token_hit {
+                return false;
+            }
+        }
+        if !self.request_type.is_empty() && item.request_type != self.request_type {
+            return false;
+        }
+        if !self.error_class.is_empty() {
+            let ec = item.final_error_class.as_deref().unwrap_or("").trim();
+            if ec.is_empty() || ec != self.error_class.as_str() {
+                return false;
+            }
+        }
+        match self.cache_status.as_str() {
+            "hit" => {
+                if item.cached_tokens.unwrap_or(0) <= 0 {
+                    return false;
+                }
+            }
+            "miss" => {
+                if item.cached_tokens.unwrap_or(0) != 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if !self.tag_filter.trim().is_empty()
+            && !item.tags.iter().any(|t| t.tag == self.tag_filter.trim())
+        {
+            return false;
+        }
+        if self.triage[0] && outcome != "recovered" {
+            return false;
+        }
+        if self.triage[1] && item.drift_count.unwrap_or(0) <= 0 {
+            return false;
+        }
+        if self.triage[2] && item.warning_count.unwrap_or(0) <= 0 {
+            return false;
+        }
+        if self.triage[3] || self.triage[4] {
+            return false;
+        }
+        if self.triage[5] {
+            let bridged = match (item.src_proto.as_ref(), item.protocol.as_ref()) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            if !bridged {
+                return false;
+            }
+        }
+        if self.triage[6] && item.status_code == 499 {
+            return false;
+        }
+        true
+    }
+
+    /// F3: nhánh thuần phẳng của `matches_turn_filter_for_insert` —
+    /// mọi điều kiện kiểm được từ payload mà không cần dựng turn row.
+    /// Chỉ nhanh-chặn; bản đầy đủ trên row (turn_status/recovered/
+    /// gate counts/request_types/error_classes/tags suy từ bundle)
+    /// vẫn là quyết định cuối khi thật sự chèn.
+    fn flat_turn_filter_for_insert(&self, item: &RequestLoggedEvent) -> bool {
+        if self.page != 1 || !self.q.trim().is_empty() {
+            return false;
+        }
+        let outcome = &*item.effective_outcome();
+        match self.outcome.as_str() {
+            "" => {}
+            "200" => {
+                if outcome != "success" {
+                    return false;
+                }
+            }
+            "recovered" => {
+                if outcome != "recovered" {
+                    return false;
+                }
+            }
+            "final_error" => {
+                if outcome != "final_error" {
+                    return false;
+                }
+            }
+            "gate_blocked_only" => {
+                if outcome != "gate_blocked_all" {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if !self.matches_client(&item.effective_client_id()) {
+            return false;
+        }
+        if !self.leg_id.trim().is_empty() {
+            return false;
+        }
+        if !self.request_type.is_empty()
+            && item.request_type != self.request_type
+            && item.prompt.as_ref().is_none_or(|pr| {
+                !pr.request_types.iter().any(|t| t == &self.request_type)
+            })
+        {
+            return false;
+        }
+        if !self.error_class.is_empty()
+            && item.prompt.as_ref().is_none_or(|pr| {
+                !pr.error_classes.iter().any(|c| c == &self.error_class)
+            })
+        {
+            return false;
+        }
+        match self.cache_status.as_str() {
+            "hit" => {
+                if item.cached_tokens.unwrap_or(0) <= 0
+                    && item.prompt.as_ref().is_none_or(|pr| pr.cached_tokens <= 0)
+                {
+                    return false;
+                }
+            }
+            "miss" => {
+                if item.cached_tokens.unwrap_or(0) != 0
+                    || item.prompt.as_ref().is_some_and(|pr| pr.cached_tokens != 0)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if !self.tag_filter.trim().is_empty()
+            && !item.tags.iter().any(|t| t.tag == self.tag_filter.trim())
+            && item.prompt.as_ref().is_none_or(|pr| {
+                !pr.tags.iter().any(|t| t.tag == self.tag_filter.trim())
+            })
+        {
+            return false;
+        }
+        if self.triage[0] && outcome != "recovered" {
+            return false;
+        }
+        if self.triage[1] && item.drift_count.unwrap_or(0) <= 0 {
+            return false;
+        }
+        if self.triage[2] && item.warning_count.unwrap_or(0) <= 0 {
+            return false;
+        }
+        if self.triage[3] || self.triage[4] {
+            return false;
+        }
+        if self.triage[5] {
+            let bridged = match (
+                item.src_proto.as_ref().or(item.prompt.as_ref().and_then(|pr| pr.src_proto.as_ref())),
+                item.protocol.as_ref().or(item.prompt.as_ref().and_then(|pr| pr.protocol.as_ref())),
+            ) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            if !bridged {
+                return false;
+            }
+        }
+        if self.triage[6] && item.status_code == 499 {
+            return false;
+        }
         true
     }
 
@@ -1370,7 +2355,7 @@ impl Tab {
         if self.page != 1 || !self.q.trim().is_empty() {
             return false;
         }
-        let outcome = item.effective_outcome();
+        let outcome = &*item.effective_outcome();
         match self.outcome.as_str() {
             "" => {}
             "200" => {
@@ -1395,8 +2380,8 @@ impl Tab {
             }
             _ => {}
         }
-        let client_id = item.effective_client_id();
-        if !self.matches_client(&client_id) {
+        let client_id = &*item.effective_client_id();
+        if !self.matches_client(client_id) {
             return false;
         }
         if !self.leg_id.trim().is_empty() {
@@ -1465,7 +2450,23 @@ impl Tab {
     /// `turns`, cat duoi theo page_size, `turns_total +1`, chong trung
     /// theo (session_id, turn_id). Khong dung selection/panel luot.
     fn try_insert_live_turn(&mut self, ev: &RequestLoggedEvent, page_size: i64) -> bool {
+        // F3: gate rẻ trước to_turn_row() như đường Requests (page/
+        // mode, trùng (session, turn) trên chuỗi phẳng, predicate
+        // không-cần-row) — điều kiện chèn giữ nguyên.
         if self.mode != ViewMode::Turns || self.page != 1 {
+            return false;
+        }
+        let (flat_sid, flat_tid) = (
+            ev.session_id.as_str(),
+            ev.turn_id.as_str(),
+        );
+        if !flat_sid.is_empty()
+            && !flat_tid.is_empty()
+            && self.turns.iter().any(|t| t.session_id == flat_sid && t.turn_id == flat_tid)
+        {
+            return false;
+        }
+        if !self.flat_turn_filter_for_insert(ev) {
             return false;
         }
         let Some(row) = ev.to_turn_row() else {
@@ -1491,25 +2492,101 @@ impl Tab {
         self.try_insert_live_turn(ev, page_size)
     }
 
-    /// sseins-a: tab nay co chen duoc su kien tai cho (dung che do xem
-    /// cua tab) khong - du truong ve dong + khop chac chan + chua trung.
-    fn insertable_live(&self, item: &RequestLoggedEvent) -> bool {
+    /// F3: kiểm-tra-rồi-dựng-row trong MỘT chỗ: gate rẻ (trang/điều
+    /// kiện của đường hiện tại) -> trùng (session/turn hoặc
+    /// request_id trên chuỗi phẳng) -> predicate phẳng (tab nền đã
+    /// qua cổng loaded/page vẫn nhanh-chặn trùng/filter-không-khớp
+    /// ở đây TRƯỚC khi dựng row) -> dựng row đúng 1 lần -> bản đầy
+    /// đủ trên row. Trả row đã dựng để caller chèn ngay (trước đây
+    /// row bị huỷ, lần chèn dựng lại lần hai). None = không chèn
+    /// được tại chỗ (caller giữ đường cũ). Tập điều kiện giữ nguyên.
+    fn build_insert_row_live(&self, item: &RequestLoggedEvent) -> Option<BuiltRow> {
+        if self.page != 1 {
+            return None;
+        }
         match self.mode {
             ViewMode::Requests => {
-                item.is_full_row_payload()
-                    && item.to_row().is_some_and(|row| {
-                        !self.items.iter().any(|r| r.request_id == row.request_id)
-                            && self.matches_filter_for_insert(item, &row)
-                    })
+                if !item.is_full_row_payload() {
+                    return None;
+                }
+                if !item.request_id.is_empty()
+                    && self.items.iter().any(|r| r.request_id == item.request_id)
+                {
+                    return None;
+                }
+                if !self.flat_filter_for_insert(item) {
+                    return None;
+                }
+                let row = item.to_row()?;
+                if self.items.iter().any(|r| r.request_id == row.request_id) {
+                    return None;
+                }
+                if !self.matches_filter_for_insert(item, &row) {
+                    return None;
+                }
+                Some(BuiltRow::Request(row))
             }
             ViewMode::Turns => {
-                item.is_full_turn_payload()
-                    && item.to_turn_row().is_some_and(|row| {
-                        !self.turns.iter().any(|t| {
-                            t.session_id == row.session_id && t.turn_id == row.turn_id
-                        }) && self.matches_turn_filter_for_insert(item, &row)
+                if !item.is_full_turn_payload() {
+                    return None;
+                }
+                if !item.session_id.is_empty()
+                    && !item.turn_id.is_empty()
+                    && self.turns.iter().any(|t| {
+                        t.session_id == item.session_id && t.turn_id == item.turn_id
                     })
+                {
+                    return None;
+                }
+                if !self.flat_turn_filter_for_insert(item) {
+                    return None;
+                }
+                let row = item.to_turn_row()?;
+                if self.turns.iter().any(|t| {
+                    t.session_id == row.session_id && t.turn_id == row.turn_id
+                }) {
+                    return None;
+                }
+                if !self.matches_turn_filter_for_insert(item, &row) {
+                    return None;
+                }
+                Some(BuiltRow::Turn(row))
             }
+        }
+    }
+
+    /// sseins-a: tab nay co chen duoc su kien tai cho (dung che do xem
+    /// cua tab) khong - du truong ve dong + khop chac chan + chua trung.
+    /// F3: delegate sang `build_insert_row_live` (row dựng 1 lần khi
+    /// quyết định chèn, không dựng lại ở bước chèn).
+    fn insertable_live(&self, item: &RequestLoggedEvent) -> bool {
+        self.build_insert_row_live(item).is_some()
+    }
+
+    /// F3: chèn row ĐÃ DỰNG (từ `LiveAction::Insert`) — không dựng
+    /// lại, không xét lại điều kiện; cắt đuôi/total/seen như cũ.
+    /// Trả false nếu tab đang ở chế độ xem khác loại row (không
+    /// thể xảy ra khi row do chính tab này dựng) để caller về
+    /// fallback an toàn.
+    fn insert_built_row_live(&mut self, built: BuiltRow, page_size: i64) -> bool {
+        match (self.mode, built) {
+            (ViewMode::Requests, BuiltRow::Request(row)) => {
+                let rid = row.request_id.clone();
+                let cap = page_size.max(1) as usize;
+                self.items.insert(0, row);
+                self.items.truncate(cap);
+                self.total += 1;
+                self.seen_page_ids.insert(rid);
+                true
+            }
+            (ViewMode::Turns, BuiltRow::Turn(row)) => {
+                let cap = page_size.max(1) as usize;
+                self.turns.insert(0, row);
+                self.turns.truncate(cap);
+                self.turns_total += 1;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1526,11 +2603,13 @@ impl Tab {
                 // giữ đường tải bù qua cổng 2s (fallback), không chèn
                 // vào danh sách sắp bị thay thế.
                 LiveAction::MarkDirty
-            } else if self.insertable_live(item) {
+            } else if let Some(built) = self.build_insert_row_live(item) {
                 // sseins-a: payload đủ + khớp chắc chắn -> chèn tại chỗ,
-                // không gọi API. Thiếu trường/không khớp/trùng -> Reload
-                // qua throttle 2s như cũ (fallback, không bão truy vấn).
-                LiveAction::Insert
+                // không gọi API. F3: row vừa dựng được mang thẳng sang
+                // bước chèn (đường tab đang mở không còn dựng 2 lần).
+                // Thiếu trường/không khớp/trùng -> Reload qua throttle
+                // 2s như cũ (fallback, không bão truy vấn).
+                LiveAction::Insert(built)
             } else {
                 LiveAction::Reload
             }
@@ -1544,11 +2623,11 @@ impl Tab {
     /// Đếm badge lỗi chưa xem cho tab nền (tách từ record_background để
     /// đường chèn sseins-a giữ nguyên semantics badge khi đã chèn dòng).
     fn count_unseen_error(&mut self, item: &RequestLoggedEvent) {
-        let outcome = item.effective_outcome();
-        let client_id = item.effective_client_id();
+        let outcome = &*item.effective_outcome();
+        let client_id = &*item.effective_client_id();
         if outcome == "final_error"
             && (self.outcome.is_empty() || self.outcome == "final_error")
-            && self.matches_client(&client_id)
+            && self.matches_client(client_id)
         {
             self.unseen_errors += 1;
         }
@@ -1618,6 +2697,7 @@ impl Tab {
         self.load_generation += 1;
         self.loading = true;
         self.error = None;
+        self.facets_pending_signature = None;
         // Lấy cờ ngay: sự kiện mới trong lúc tải phải giữ cờ cho lần sau.
         self.refreshing_dirty |= std::mem::take(&mut self.dirty);
     }
@@ -1664,6 +2744,9 @@ impl Tab {
             since_preset: "1h".to_string(),
             triage: [false; 7],
             facets: None,
+            facets_signature: None,
+            facets_fetched_at: None,
+            facets_pending_signature: None,
             page: 1,
             total: 0,
             summary: Default::default(),
@@ -1691,6 +2774,8 @@ impl Tab {
             new_rows: 0,
             unseen_errors: 0,
             reveal_selected: false,
+            rows_formatted_last_frame: 0,
+            turn_expanded_height: 26.0,
             seen_page_ids: std::collections::HashSet::new(),
             suppress_diff_toast: true,
         }
@@ -1794,6 +2879,37 @@ impl Tab {
             has_rc11_recovery: self.triage[4],
             protocol_bridged: self.triage[5],
             exclude_disconnected: self.triage[6],
+        }
+    }
+
+    /// perffix-e F4: chữ ký facets hiện hành của tab — `since_preset`
+    /// là khóa khoảng ổn định thay cho `since_ts` trôi theo thời gian.
+    fn facets_signature_now(&self) -> String {
+        self.query(1).facets_signature(&self.since_preset)
+    }
+
+    /// Ghi facets thành công: chỉ khi đúng chữ ký đang chờ của lần tải
+    /// hiện tại VÀ còn khớp bộ lọc hiện tại (generation đã lọc ở
+    /// handler) — facets cho chữ ký cũ không ghi đè số đếm của chữ ký
+    /// mới. Chỉ đường này mới cập nhật mốc lấy thành công.
+    fn record_facets_ok(&mut self, signature: &str, facets: LogFacets, now: Instant) {
+        if self.facets_pending_signature.as_deref() != Some(signature) {
+            return;
+        }
+        self.facets_pending_signature = None;
+        if signature != self.facets_signature_now() {
+            return;
+        }
+        self.facets = Some(facets);
+        self.facets_signature = Some(signature.to_string());
+        self.facets_fetched_at = Some(now);
+    }
+
+    /// Lỗi facets: giữ facets + chữ ký + mốc thành công cũ nguyên vẹn,
+    /// chỉ bỏ chữ ký đang chờ (lần đủ điều kiện sau thử lại).
+    fn record_facets_err(&mut self, signature: &str) {
+        if self.facets_pending_signature.as_deref() == Some(signature) {
+            self.facets_pending_signature = None;
         }
     }
 
@@ -1922,12 +3038,18 @@ pub struct NhLogsApp {
     /// tiên, nền trong suốt 65% (opacity 0.65 qua Win32 layered window).
     mini_mode: bool,
     mini_applied: bool,
-    // cửa sổ đang ẩn xuống tray — khi ẩn, update() tự hẹn repaint 400ms
-    // để còn rút sự kiện tray (v0.1.4, xem update()).
+    // cửa sổ đang ẩn xuống tray — khi ẩn, update() đi đường tắt không
+    // vẽ (F5, perffix-f; trước đó hẹn repaint 400ms, v0.1.4).
     window_hidden: bool,
     /// v0.1.9: đồng bộ state cần nhớ (bộ lọc/LIVE/hình học) xuống config.
+    /// F7 (perffix-g): cổng 500ms dùng chung cho snapshot `to_cfg mọi tab`
+    /// và lần ghi config — ngoài `state_dirty` hoặc khi cổng tới hạn thì
+    /// frame không snapshot/ghi; trường lưu token/dịch đi qua cùng cờ này.
     state_dirty: bool,
     last_state_save: Instant,
+    /// Mốc snapshot `to_cfg` gần nhất (F7) — tách khỏi `last_state_save`
+    /// để khoảng 500ms chưa ghi đĩa vẫn là một snapshot cho cả 2 cổng.
+    last_state_snapshot: Instant,
     /// v0.1.16: tự cập nhật từ GitHub Releases.
     update_state: UpdateState,
     /// Token GitHub đã lưu xuống đĩa gần nhất — ô nhập đổi là tự lưu
@@ -2090,6 +3212,7 @@ impl NhLogsApp {
             window_hidden: false,
             state_dirty: false,
             last_state_save: Instant::now(),
+            last_state_snapshot: Instant::now(),
             tx,
             rx,
             ctx_handle: Arc::new(Mutex::new(None)),
@@ -2347,6 +3470,24 @@ impl NhLogsApp {
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
         let query = tab.query(self.page_size);
+        // perffix-e F4: chỉ fetch facets khi tải tay, chữ ký đổi, chưa có
+        // facets, hoặc quá TTL — Auto/Background cùng chữ ký trong TTL
+        // giữ facets đang hiển thị và bỏ GET facets.
+        let facets_signature = query.facets_signature(&tab.since_preset);
+        let facets_age = tab
+            .facets_fetched_at
+            .map(|at| now.duration_since(at));
+        let fetch_facets = mode_is_requests(tab.mode)
+            && facets_should_fetch(
+                kind,
+                tab.facets.is_some(),
+                tab.facets_signature.as_deref() == Some(facets_signature.as_str()),
+                facets_age,
+                FACETS_TTL,
+            );
+        if fetch_facets {
+            tab.facets_pending_signature = Some(facets_signature.clone());
+        }
         let ids = tab.client_ids.clone();
         let mode = tab.mode;
         let ctx_handle = self.ctx_handle.clone();
@@ -2360,8 +3501,10 @@ impl NhLogsApp {
                     match mode {
                         ViewMode::Requests => {
                             let _ = tx.send(Msg::Logs { tab: tab_uid, generation, clients: ids.clone(), result: client.requests_for(&query, &ids) });
-                            // facets cho số đếm chip — lỗi thì giữ facets cũ
-                            let _ = tx.send(Msg::Facets { tab: tab_uid, generation, result: client.facets(&query.facets_variant()) });
+                            // facets cho số đếm chip — chỉ khi quyết định cache cho fetch
+                            if fetch_facets {
+                                let _ = tx.send(Msg::Facets { tab: tab_uid, generation, signature: facets_signature.clone(), result: client.facets(&query.facets_variant()) });
+                            }
                         }
                         ViewMode::Turns => {
                             let _ = tx.send(Msg::Turns { tab: tab_uid, generation, clients: ids.clone(), result: client.turns_for(&query, &ids) });
@@ -2390,14 +3533,19 @@ impl NhLogsApp {
         });
     }
 
-    // Một trang rộng, không kế thừa bất kỳ bộ lọc nào của tab.
+    // F6 (perffix-g): chỉ chạy khi known_clients trống (đã nhớ client
+    // thì không tải lại một trang chỉ để khôi phục cùng danh sách);
+    // trang 200 thay vì 1000. Không kế thừa bất kỳ bộ lọc nào của tab.
     fn discover_clients(&self) {
+        if !self.cfg.known_clients.is_empty() {
+            return;
+        }
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
         let ctx = self.ctx_handle.clone();
         std::thread::spawn(move || {
             let Ok(api) = ApiClient::new(&base) else { return };
-            let q = LogQuery { page: 1, page_size: 1000, ..Default::default() };
+            let q = LogQuery { page: 1, page_size: 200, ..Default::default() };
             if let Ok(page) = api.log_requests(&q) {
                 let mut seen = std::collections::HashSet::new();
                 let pairs = page.items.into_iter().filter(|r| seen.insert(r.client_id.clone()))
@@ -2674,7 +3822,7 @@ impl NhLogsApp {
                             }
                         }
                         self.refresh_background();
-                        if item.effective_outcome() == "final_error" {
+                        if &*item.effective_outcome() == "final_error" {
                             self.unseen_errors += 1;
                             // Log chẩn đoán (v0.1.13): final_error qua SSE
                             // rất thưa (~1% traffic) nên ghi lại được —
@@ -2696,21 +3844,17 @@ impl NhLogsApp {
                         // bắn tải ngay theo từng sự kiện; MarkDirty giữ luật
                         // dirty cũ và cũng đánh dấu cần tải bù qua cổng.
                         match self.live_action(&item, true, self.live_on, self.paused) {
-                            LiveAction::Insert => {
+                            LiveAction::Insert(built) => {
                                 // sseins-a: chèn dòng vào đầu items, cắt đuôi
                                 // theo page_size, total +1 — KHÔNG gọi API.
-                                // Pill/dirty/selection giữ nguyên (try_insert_live
-                                // không đụng selected/selected_id/panel).
+                                // F3: `built` là row đã dựng trong bước
+                                // kiểm tra của live_action — chèn thẳng,
+                                // không dựng lại lần hai. Pill/dirty/
+                                // selection giữ nguyên (chèn không đụng
+                                // selected/selected_id/panel).
                                 let ps = self.page_size;
-                                let active_mode = self.tabs[self.active].mode;
-                                let inserted = match active_mode {
-                                    ViewMode::Requests => {
-                                        self.tabs[self.active].try_insert_live(&item, ps)
-                                    }
-                                    ViewMode::Turns => {
-                                        self.tabs[self.active].try_insert_live_turn(&item, ps)
-                                    }
-                                };
+                                let inserted = self.tabs[self.active]
+                                    .insert_built_row_live(built, ps);
                                 if !inserted {
                                     // Race hiếm (trùng/không khớp sau khi
                                     // live_action đã xét): về đường fallback.
@@ -3331,7 +4475,11 @@ impl NhLogsApp {
     /// save vào từng handler và không sót đường thay đổi nào (kể cả hành
     /// động từ tray). reset_filters cũng đi qua đường này nên trạng thái
     /// sau reset được nhớ như mọi thay đổi khác.
-    fn sync_persisted_state(&mut self, ctx: &egui::Context) {
+    /// F7 (perffix-g): snapshot `to_cfg` mọi tab + các trường đơn xuống
+    /// `cfg` — chỉ được gọi khi `state_dirty` hoặc cổng 500ms tới hạn,
+    /// để frame rảnh không dựng Vec<TabCfg> (clone mọi chuỗi lọc) mỗi
+    /// frame. Đặt `state_dirty` khi snapshot thật sự đổi `cfg`.
+    fn snapshot_tab_state(&mut self) {
         {
             let tabs_cfg: Vec<crate::config::TabCfg> =
                 self.tabs.iter().map(|t| t.to_cfg()).collect();
@@ -3358,6 +4506,29 @@ impl NhLogsApp {
             c.triage = cur.triage;
             if c.live_on != self.live_on { c.live_on = self.live_on; self.state_dirty = true; }
             if c.mini_mode != self.mini_mode { c.mini_mode = self.mini_mode; self.state_dirty = true; }
+        }
+        self.last_state_snapshot = Instant::now();
+    }
+
+    /// F7: ghi nốt snapshot + config xuống đĩa (qua cổng nguyên tử
+    /// tmp+rename trong `config::save`) — đường thoát `on_exit`/`quit_app`
+    /// và nút Lưu cấu hình dùng chung, để cấu hình vừa đổi (kể cả gõ
+    /// token/dịch trong khoảng 500ms chưa tới cổng) không bị mất khi thoát.
+    fn flush_persisted_state(&mut self) {
+        self.snapshot_tab_state();
+        if self.state_dirty {
+            let _ = crate::config::save(&self.cfg);
+            self.state_dirty = false;
+            self.last_state_save = Instant::now();
+            self.last_state_snapshot = Instant::now();
+        }
+    }
+
+    fn sync_persisted_state(&mut self, ctx: &egui::Context) {
+        // F7: chỉ snapshot khi đã có thay đổi được đánh dấu hoặc cổng
+        // 500ms tới hạn — frame rảnh chỉ đọc cờ + hai mốc thời gian.
+        if self.state_dirty || self.last_state_snapshot.elapsed() >= Duration::from_millis(500) {
+            self.snapshot_tab_state();
         }
         let (pos, size) = if self.offscreen_start {
             (None, None) // đang ở trạng thái sinh 1×1 ngoài màn hình — không ghi
@@ -3390,9 +4561,9 @@ impl NhLogsApp {
 
 impl eframe::App for NhLogsApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Ghi nốt state trước khi thoát (đường thoát bình thường; đường
-        // Quit từ tray đi qua process::exit nên trông vào bản ghi gộp 2s).
-        let _ = crate::config::save(&self.cfg);
+        // F7: ghi nốt state trước khi thoát — snapshot `to_cfg` + cờ
+        // dirty (gồm token/dịch vừa gõ chưa tới cổng 500ms) rồi mới lưu.
+        self.flush_persisted_state();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -3480,12 +4651,12 @@ impl eframe::App for NhLogsApp {
             self.window_hidden = true;
             crate::log::line("window hidden (close -> tray)");
         }
-        // Đang ẩn xuống tray: tự hẹn frame kế sau 400ms để update() còn
-        // chạy mà rút sự kiện tray — không trông cậy duy nhất vào
-        // request_repaint từ thread pump (v0.1.4).
-        if self.window_hidden {
-            ctx.request_repaint_after(Duration::from_millis(400));
-        }
+        // F5 (perffix-f): cửa sổ ẩn KHÔNG còn hẹn frame 400ms vô điều
+        // kiện. Thread pump tray (tray.rs, không đụng) tự
+        // request_repaint + tự hiện cửa sổ ở mức OS khi có action, và
+        // mọi thread nền tự request_repaint khi có kết quả — nhịp nền
+        // duy nhất còn lại nằm ở mốc kế tiếp tính ở cuối update()
+        // (toast hết hạn / mốc Lost 15s / poll dự phòng / cổng auto).
         // Hành động từ tray — HAI đường (v0.1.4): (1) pump thread gửi qua
         // mpsc + request_repaint; (2) rút trực tiếp receiver tray-icon
         // ngay trong update(). Hai đường cạnh tranh trên cùng một kênh
@@ -3712,11 +4883,13 @@ impl eframe::App for NhLogsApp {
                     self.error = Some(e);
                     self.finish_tab_load(true);
                 }
-                Msg::Facets { result: Ok(f), .. } => {
-                    self.facets = Some(f);
+                Msg::Facets { signature, result: Ok(f), .. } => {
+                    self.record_facets_ok(&signature, f, Instant::now());
                 }
-                Msg::Facets { result: Err(_), .. } => {
-                    // facets hỏng không chặn bảng chính — chip tạm mất số đếm
+                Msg::Facets { signature, result: Err(_), .. } => {
+                    // facets hỏng không chặn bảng chính — giữ facets cũ
+                    // và không cập nhật mốc cache thành công.
+                    self.record_facets_err(&signature);
                 }
                 Msg::TurnChildren { key, offset, result, .. } => {
                     if let Some(entry) = self.turn_children.get_mut(&key) {
@@ -3827,11 +5000,6 @@ impl eframe::App for NhLogsApp {
         // poll bị cổng giữ lại, hoặc chỗ đồng thời vừa nhả).
         self.dispatch_queued_loads();
         self.try_auto_reloads(Instant::now());
-        // Còn toast sống thì hẹn frame đều để toast tự hết hạn đúng
-        // 10s kể cả khi cửa sổ chính đang rảnh (v0.1.13).
-        if !self.toasts.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
         // Poll dự phòng (v0.1.2): SSE không Connected thì tự tải lại trang 1
         // mỗi 10s theo đúng luật làm mới LIVE — dữ liệu không bao giờ đứng
         // yên kể cả khi kênh SSE hỏng hẳn. SSE nối lại là poll tự tắt.
@@ -3854,30 +5022,65 @@ impl eframe::App for NhLogsApp {
             }
         }
         {
-            // throttle-a: hẹn repaint đúng mốc cổng tự động tới lượt (tối
-            // đa còn lại trong khoảng giãn 2 giây) hoặc 100ms khi còn hàng
-            // đợi chờ chỗ đồng thời; nhịp nền bên dưới giữ nguyên.
+            // F5 (perffix-f): hẹn frame đúng mốc kế tiếp thay cho ba
+            // nhịp cứng cũ (toast 500ms, LIVE rảnh 5s, ẩn 400ms ở trên).
+            // Mốc gồm: toast hết hạn sớm nhất, mốc Lost 15s (chỉ khi
+            // LIVE Connected chưa Lost — byte cuối + SILENCE_LIMIT),
+            // mốc poll dự phòng kế tiếp (chỉ khi gate đủ điều kiện,
+            // giống mốc cổng auto vốn đã tính chính xác), và mốc cổng
+            // tự động 2s. Trần 500ms chỉ khi chưa có mốc nào mà còn
+            // tải/hàng đợi — có mốc thì mốc luôn thắng trần; không có
+            // mốc và không việc nền thì không hẹn — các
+            // thread nền tự request_repaint khi có kết quả, và
+            // translation/update-check/poll dự phòng vốn không dựa vào
+            // frame nền riêng (kết quả về qua Msg + repaint, poll dự
+            // phòng nằm ngay trong mốc này).
             let now = Instant::now();
-            let mut delay: Option<Duration> = if self.loading {
-                Some(Duration::from_millis(500))
-            } else if self.live_on {
-                // Nhịp chậm 5s CHỈ để: mốc "mất kết nối >15s" (§3.4) kịp lật trạng
-                // thái và tray tooltip kịp tươi. Ngoài ra UI ngủ theo sự kiện.
-                Some(Duration::from_secs(5))
+            let toast_expires_in = self
+                .toasts
+                .iter()
+                .map(|c| TOAST_TTL.saturating_sub(now.duration_since(c.created)))
+                .min();
+            let lost_in = if self.live_on && self.conn_state_display() == ConnState::Connected {
+                self.last_event_at
+                    .map(|t| crate::sse::SILENCE_LIMIT.saturating_sub(now.duration_since(t)))
             } else {
                 None
             };
-            if !self.queued_loads.is_empty() {
-                delay = Some(delay.map_or(Duration::from_millis(100), |d| {
-                    d.min(Duration::from_millis(100))
-                }));
-            }
+            // PollGate với since_last_poll đặt ở mốc tới hạn chỉ để
+            // hỏi "gate đủ điều kiện không" — mốc còn lại thật tính từ
+            // last_poll_at ở dưới.
+            let poll_gate = crate::sse::PollGate {
+                live_on: self.live_on,
+                paused: self.paused,
+                connected: self.conn_state_display() == ConnState::Connected,
+                page: self.page,
+                panel_open: self.panel.is_some(),
+                has_search: !self.q.trim().is_empty(),
+                since_last_poll: crate::sse::FALLBACK_POLL_INTERVAL,
+            };
+            let fallback_poll_in = if crate::sse::should_fallback_poll(&poll_gate) {
+                Some(
+                    crate::sse::FALLBACK_POLL_INTERVAL
+                        .saturating_sub(self.last_poll_at.elapsed()),
+                )
+            } else {
+                None
+            };
+            let mut auto_retry_in: Option<Duration> = None;
             for t in &self.tabs {
                 if let Some(d) = t.auto_retry_delay(now) {
-                    delay = Some(delay.map_or(d, |cur| cur.min(d)));
+                    auto_retry_in = Some(auto_retry_in.map_or(d, |cur| cur.min(d)));
                 }
             }
-            if let Some(d) = delay {
+            let wake = WakeInputs {
+                toast_expires_in,
+                lost_in,
+                fallback_poll_in,
+                auto_retry_in,
+                has_background_work: self.loading || !self.queued_loads.is_empty(),
+            };
+            if let Some(d) = next_repaint_delay(&wake) {
                 ctx.request_repaint_after(d);
             }
         }
@@ -3885,6 +5088,23 @@ impl eframe::App for NhLogsApp {
         // Esc và phím tắt không tác động tới tab/panel dưới Changelog.
         if self.changelog.is_none() || self.mini_mode {
             self.handle_keys(ctx);
+        }
+        // F5 (perffix-f): ĐƯỜNG TẮT KHI ẨN — cửa sổ đang ẩn ở tray và
+        // không có toast nào thì không vẽ gì thêm nữa. Mọi xử lý cần
+        // thiết đã chạy ở trên trong frame này: sync_persisted_state,
+        // rút tray action + poll_direct, pump Msg (kể cả SSE/translation/
+        // update-check/health), dispatch/try_auto_reloads, poll dự
+        // phòng và hẹn mốc kế tiếp. Chỉ còn tooltip tray cần tươi khi
+        // trạng thái kết nối lật ở mốc Lost. Bỏ qua render_toast_window
+        // khi ẩn + không toast nghĩa là bỏ viewport rỗng mỗi frame nền
+        // (trước F5, nhịp 400ms vẫn gọi nó). Khi cửa sổ HIỆN thì vẫn gọi
+        // mỗi frame như cũ — comment trong render_toast_window (viewport
+        // thường trực tránh cửa sổ to giữa màn hình trên Windows) phải
+        // giữ nguyên ở đường hiện; khi ẩn mà CÓ toast cũng đi đường
+        // hiện qua render_toast_window để toast vẫn nổ đúng lúc.
+        if self.window_hidden && self.toasts.is_empty() {
+            self.update_tray_tooltip();
+            return;
         }
         self.render_toast_window(ctx);
         if self.mini_mode {
@@ -4086,7 +5306,8 @@ impl NhLogsApp {
             TrayAction::HideToTray => {
                 // Cửa sổ đã bị ẩn ở mức Win32 bởi subclass proc (tray.rs)
                 // ngay khi người dùng bấm X — ở đây chỉ đồng bộ trạng
-                // thái để vòng lặp khi ẩn (repaint 400ms + tray) chạy đúng.
+                // thái để vòng lặp khi ẩn (đường tắt F5 + mốc kế tiếp)
+                // chạy đúng.
                 self.window_hidden = true;
                 crate::log::line("window hidden (close -> tray, win32)");
             }
@@ -4099,6 +5320,10 @@ impl NhLogsApp {
     /// bảo đảm cuối cùng kể cả khi vòng lặp eframe đã ngủ.
     fn quit_app(&mut self, ctx: &egui::Context) {
         crate::log::line("quit_app");
+        // F7: ghi nốt trước khi process::exit (đường nút Thoát trong
+        // Cấu hình); Quit từ tray đi thẳng process::exit ở pump nên
+        // vẫn trông vào bản ghi gộp 500ms như comment trên on_exit.
+        self.flush_persisted_state();
         self.quitting = true;
         self.stop_sse();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -5240,7 +6465,27 @@ impl NhLogsApp {
         let text_color = ui.visuals().text_color();
         let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
         let mut clicked: Option<usize> = None;
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        // perffix-a F1: chỉ format/layout/interact các hàng giao clip của
+        // ScrollArea (+ đệm 2 hàng/phía); chiều cao cuộn tổng không đổi.
+        // Hàng ngoài khoảng vẽ được thay bằng spacer cùng chiều cao.
+        // Reveal hàng chọn (phím ↑/↓) luôn đưa hàng chọn vào khoảng vẽ
+        // để scroll_to_me gọi được đúng Response trong frame đó.
+        let reveal_idx: Option<usize> = if self.reveal_selected {
+            self.selected.filter(|&i| i < self.items.len())
+        } else {
+            None
+        };
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
+            // perffix-c: item_spacing.y TOÀN CỤC là 6px (style app); mỗi
+            // allocate_exact_size bên dưới cộng thêm 6px phantom:
+            // cursor đi nhanh hơn tọa độ painter THỰC của hàng (top tính
+            // tay từ area.min.y) nên tổng nội dung phình, egui cho cuộn
+            // quá cuối thật và cuối bảng thừa vùng trống ~5 nhịp dù
+            // tổng cursor đúng một lần theo pitch (perffix-b). Giống
+            // bảng Lượt: ép y=0 để cursor khớp đúng painter.
+            ui.spacing_mut().item_spacing.y = 0.0;
             // v0.1.13: chế độ thu nhỏ chỉ vẽ 3 hàng đầu tiên.
             let row_count = if self.mini_mode {
                 self.items.len().min(3)
@@ -5251,9 +6496,41 @@ impl NhLogsApp {
             // tất cả, chỉ còn đúng 3 hàng trong bảng.
             let header_h = if self.mini_mode { 0.0 } else { HEADER_H };
             let lead = if self.mini_mode { 0.0 } else { 1.0 };
-            let total_h = header_h + lead + row_count as f32 * (ROW_H + 1.0);
-            let (area, _) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::hover());
-            let painter = ui.painter_at(area);
+            let pitch = ROW_H + 1.0;
+            // perffix-b: tổng này CHỈ còn để vẽ rect painter; cursor
+            // layout cấp phát header + spacer + hàng vẽ + spacer đúng
+            // một lần (xem table_scroll_height).
+            let total_h = table_scroll_height(header_h, lead, pitch, row_count);
+            let tops: Vec<f32> = (0..row_count).map(|i| i as f32 * pitch).collect();
+            let heights: Vec<f32> = vec![pitch; row_count];
+            let mut draw = visible_rows_before(&tops, &heights, viewport.min.y - header_h - lead, viewport.max.y - header_h - lead, 2);
+            if let Some(sel) = reveal_idx.filter(|&i| i < row_count) {
+                draw.start = draw.start.min(sel);
+                draw.end = draw.end.max(sel + 1).min(row_count);
+            }
+            {
+                let win = draw.end.saturating_sub(draw.start);
+                if win != self.rows_formatted_last_frame {
+                    crate::log::line(&format!(
+                        "perffix-a F1 requests: formatted {win}/{row_count} rows this frame (draw {draw:?})"
+                    ));
+                }
+                self.rows_formatted_last_frame = win;
+            }
+            // perffix-b: cursor layout CHỈ cấp phát header/lead ở đây;
+            // mỗi hàng được vẽ cấp phát đúng một nhịp pitch bên dưới,
+            // spacer đầu/cuối bù phần hàng bị bỏ — tổng cursor = đúng
+            // một lần chiều cao cuộn (trước đây khối total_h bị cấp phát
+            // thêm khiến cuộn phình và cuối bảng có vùng trống thừa).
+            // Painter clip phủ toàn bộ nội dung (kể cả phần ngoài khung
+            // nhìn — egui tự cắt theo clip của ScrollArea khi hiện).
+            let (area, _) = ui.allocate_exact_size(
+                egui::vec2(total_w, (header_h + lead).max(1.0)),
+                egui::Sense::hover(),
+            );
+            let full_rect = egui::Rect::from_min_size(area.min, egui::vec2(total_w, total_h));
+            let painter = ui.painter_at(full_rect);
+            let _ = full_rect.max.y; // (giữ biến cho dễ đọc khi debug)
             // v0.1.9: MỘT cỡ chữ 12 cho toàn bảng (header, mọi cột, badge)
             // — chủ phàn nàn "chữ to chữ bé" giữa các cột ở bản cũ.
             let font_head = egui::FontId::proportional(12.0);
@@ -5294,18 +6571,41 @@ impl NhLogsApp {
                 );
             }
             // ---- Hàng dữ liệu ----
+            // Spacer thay phần hàng bị bỏ phía trên khoảng vẽ (chiều cao
+            // không đổi nên thanh cuộn/chiều cao cuộn tổng giữ nguyên).
+            if draw.start > 0 {
+                ui.allocate_exact_size(
+                    egui::vec2(total_w, draw.start as f32 * pitch),
+                    egui::Sense::hover(),
+                );
+            }
             let pointer_pos = ui.input(|inp| inp.pointer.hover_pos());
             let mut tooltip: Option<String> = None;
-            let mut tip_check = |cell: egui::Rect, text: String, tooltip: &mut Option<String>| {
+            // perffix-a F2(a): chuỗi tooltip CHỈ dựng khi con trỏ thật sự
+            // nằm trên ô (trước đây clone/format vô điều kiện mỗi hàng,
+            // mỗi frame). `text` là closure dựng chuỗi khi cần.
+            let mut tip_check = |cell: egui::Rect, text: &dyn Fn() -> String, tooltip: &mut Option<String>| {
                 if tooltip.is_none() {
                     if let Some(p) = pointer_pos {
-                        if cell.contains(p) && !text.is_empty() {
-                            *tooltip = Some(text);
+                        if cell.contains(p) {
+                            let built = text();
+                            if !built.is_empty() {
+                                *tooltip = Some(built);
+                            }
                         }
                     }
                 }
             };
+            let mut drawn = 0usize;
             for (idx, item) in self.items.iter().enumerate().take(row_count) {
+                if !(draw.start..draw.end).contains(&idx) {
+                    continue;
+                }
+                drawn += 1;
+                // perffix-b: hàng vẽ tay bằng painter không tự tiến
+                // cursor — cấp phát đúng một nhịp để cursor khớp vị trí
+                // hàng vẽ tiếp theo và tổng chiều cao cuộn.
+                let _ = ui.allocate_exact_size(egui::vec2(total_w, pitch), egui::Sense::hover());
                 let top = area.min.y + header_h + lead + idx as f32 * (ROW_H + 1.0);
                 let row = egui::Rect::from_min_size(egui::pos2(area.min.x, top), egui::vec2(total_w, ROW_H));
                 let is_final_error = item.outcome_category == "final_error";
@@ -5345,7 +6645,7 @@ impl NhLogsApp {
                     let short = format::truncate_middle(full, 16, 7, 5);
                     let (bg, fg) = variant_colors(BadgeVariant::Info, dark);
                     badge_paint_at(&painter.with_clip_rect(cell), ui, egui::pos2(cell.min.x + PAD, cy), &short, bg, fg);
-                    tip_check(cell, full.to_string(), &mut tooltip);
+                    tip_check(cell, &|| full.to_string(), &mut tooltip);
                 }
                 // 4. Model
                 {
@@ -5353,7 +6653,7 @@ impl NhLogsApp {
                     let m: &str = if item.model_id.is_empty() { "—" } else { &item.model_id };
                     let shown = elide_to_width(ui, m, font_mono_s.clone(), cell.width() - PAD * 2.0);
                     painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, shown, font_mono_s.clone(), text_color);
-                    tip_check(cell, item.model_id.clone(), &mut tooltip);
+                    tip_check(cell, &|| item.model_id.clone(), &mut tooltip);
                 }
                 // 5. Giao thức (badge)
                 {
@@ -5413,12 +6713,13 @@ impl NhLogsApp {
                         let (bg, fg) = variant_colors(BadgeVariant::Warning, dark);
                         badge_paint_at(&cp, ui, egui::pos2(bx, cy), dl, bg, fg);
                     }
-                    let tip = if item.final_error_message.is_empty() {
-                        item.path_summary.clone()
-                    } else {
-                        format!("{}\n{}", item.path_summary, item.final_error_message)
-                    };
-                    tip_check(cell, tip, &mut tooltip);
+                    tip_check(cell, &|| {
+                        if item.final_error_message.is_empty() {
+                            item.path_summary.clone()
+                        } else {
+                            format!("{}\n{}", item.path_summary, item.final_error_message)
+                        }
+                    }, &mut tooltip);
                 }
                 // 6b. Session (v0.1.22 — chủ báo thiếu cột session id)
                 {
@@ -5426,7 +6727,7 @@ impl NhLogsApp {
                     if cell.width() > 0.0 {
                         let shown = elide_to_width(ui, &item.session_id, font_mono_s.clone(), cell.width() - PAD * 2.0);
                         painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, shown, font_mono_s.clone(), text_color);
-                        tip_check(cell, item.session_id.clone(), &mut tooltip);
+                        tip_check(cell, &|| item.session_id.clone(), &mut tooltip);
                     }
                 }
                 // 6c. Turn (mặc định ẩn)
@@ -5435,14 +6736,14 @@ impl NhLogsApp {
                     if cell.width() > 0.0 {
                         let shown = elide_to_width(ui, &item.turn_id, font_mono_s.clone(), cell.width() - PAD * 2.0);
                         painter.with_clip_rect(cell).text(left(&cell), egui::Align2::LEFT_CENTER, shown, font_mono_s.clone(), text_color);
-                        tip_check(cell, item.turn_id.clone(), &mut tooltip);
+                        tip_check(cell, &|| item.turn_id.clone(), &mut tooltip);
                     }
                 }
                 // 7. Tokens / Cache — căn phải
                 {
                     let cell = match cell_of_id(&row, "tokens") { Some(c) => c, None => egui::Rect::NOTHING };
                     painter.with_clip_rect(cell).text(right(&cell), egui::Align2::RIGHT_CENTER, format::token_breakdown_text(item), font_small.clone(), text_color);
-                    tip_check(cell, format!("Input: {} · Output: {} · Cache: {}", format::format_number(item.input_tokens), format::format_number(item.output_tokens), format::format_number(item.cached_tokens)), &mut tooltip);
+                    tip_check(cell, &|| format!("Input: {} · Output: {} · Cache: {}", format::format_number(item.input_tokens), format::format_number(item.output_tokens), format::format_number(item.cached_tokens)), &mut tooltip);
                 }
                 // 8. Độ trễ — căn phải
                 {
@@ -5478,10 +6779,27 @@ impl NhLogsApp {
                     egui::Stroke::new(1.0, sep_color),
                 );
             }
+            if draw.end < row_count {
+                ui.allocate_exact_size(
+                    egui::vec2(total_w, (row_count - draw.end) as f32 * pitch),
+                    egui::Sense::hover(),
+                );
+            }
+            debug_assert_eq!(drawn, self.rows_formatted_last_frame);
+            // perffix-b: spacer đầu + hàng vẽ + spacer cuối = tổng đúng
+            // một lần (windowed_scroll_parts); không còn khối total_h
+            // cấp phát chồng lên nữa.
+            debug_assert_eq!(
+                windowed_scroll_parts(&tops, &heights, &draw).0
+                    + windowed_scroll_parts(&tops, &heights, &draw).1
+                    + windowed_scroll_parts(&tops, &heights, &draw).2,
+                row_count as f32 * pitch
+            );
             if let Some(tip) = tooltip {
                 paint_table_tooltip(ui, &tip, pointer_pos, text_color);
             }
-        });
+            })
+        .inner;
         if apply_col_resize(&mut self.cfg.req_cols, REQ_COLS, resize_events) {
             self.state_dirty = true;
         }
@@ -5519,12 +6837,58 @@ impl NhLogsApp {
             xs[i + 1] = xs[i] + widths[i];
         }
         let mut resize_events: Vec<(&'static str, Option<f32>)> = Vec::new();
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        let mut pending_expanded_height: Option<f32> = None;
+        // perffix-a F1: hàng Lượt mở rộng cao hơn nhịp 26px. Chiều cao
+        // trọn hàng (kể cả vùng request con) đo ở frame trước được giữ
+        // trong Tab.turn_expanded_height để tính khoảng hàng nhìn thấy
+        // TRƯỚC khi vẽ; hàng ngoài khoảng vẽ thay bằng spacer cùng
+        // chiều cao nên tổng chiều cuộn không đổi.
+        let expanded_key = self.expanded_turn.clone();
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let font = egui::FontId::proportional(12.0);
             let font_mono = egui::FontId::monospace(12.0);
             let pointer_pos = ui.input(|inp| inp.pointer.hover_pos());
             let mut tooltip: Option<String> = None;
+            let pitch = ROW_H + 1.0;
+            let exp_h = self.turn_expanded_height.max(pitch);
+            let mut tops: Vec<f32> = Vec::with_capacity(self.turns.len());
+            let mut heights: Vec<f32> = Vec::with_capacity(self.turns.len());
+            {
+                let mut y = 0.0f32;
+                for t in &self.turns {
+                    let is_exp = expanded_key.as_deref() == Some(turn_key(t).as_str());
+                    let h = if is_exp { exp_h } else { pitch };
+                    tops.push(y);
+                    heights.push(h);
+                    y += h;
+                }
+            }
+            let mut draw = visible_rows_before(
+                &tops,
+                &heights,
+                viewport.min.y - HEADER_H - 1.0,
+                viewport.max.y - HEADER_H - 1.0,
+                2,
+            );
+            if let Some(ek) = &expanded_key {
+                if let Some(pos) = self.turns.iter().position(|t| turn_key(t) == *ek) {
+                    draw.start = draw.start.min(pos);
+                    draw.end = draw.end.max(pos + 1).min(self.turns.len());
+                }
+            }
+            {
+                let win = draw.end.saturating_sub(draw.start);
+                if win != self.rows_formatted_last_frame {
+                    crate::log::line(&format!(
+                        "perffix-a F1 turns: formatted {win}/{} rows this frame (draw {draw:?})",
+                        self.turns.len()
+                    ));
+                }
+                self.rows_formatted_last_frame = win;
+            }
             // ---- Header (cùng xs với mọi hàng) ----
             {
                 let (area, _) = ui.allocate_exact_size(egui::vec2(total_w, HEADER_H + 1.0), egui::Sense::hover());
@@ -5564,7 +6928,19 @@ impl NhLogsApp {
                     egui::Stroke::new(1.0, sep_color),
                 );
             }
+            if draw.start > 0 {
+                ui.allocate_exact_size(
+                    egui::vec2(total_w, tops[draw.start]),
+                    egui::Sense::hover(),
+                );
+            }
+            let mut drawn = 0usize;
             for (idx, turn) in self.turns.iter().enumerate() {
+                if !(draw.start..draw.end).contains(&idx) {
+                    continue;
+                }
+                drawn += 1;
+                let row_top_y = ui.cursor().min.y;
                 let key = turn_key(turn);
                 let is_error = turn.turn_status == "error";
                 let fill = if is_error {
@@ -5593,11 +6969,15 @@ impl NhLogsApp {
                         .map(|i| cell_of(i))
                         .unwrap_or(egui::Rect::NOTHING)
                 };
-                let mut tip_check = |cell: egui::Rect, text: String, tooltip: &mut Option<String>| {
+                // perffix-a F2(a): chuỗi tooltip chỉ dựng khi hover thật.
+                let mut tip_check = |cell: egui::Rect, text: &dyn Fn() -> String, tooltip: &mut Option<String>| {
                     if tooltip.is_none() {
                         if let Some(p) = pointer_pos {
-                            if cell.contains(p) && !text.is_empty() {
-                                *tooltip = Some(text);
+                            if cell.contains(p) {
+                                let built = text();
+                                if !built.is_empty() {
+                                    *tooltip = Some(built);
+                                }
                             }
                         }
                     }
@@ -5645,7 +7025,7 @@ impl NhLogsApp {
                     let short = format::truncate_middle(full, 16, 7, 5);
                     let (bg, fg) = variant_colors(BadgeVariant::Info, dark);
                     badge_paint_at(&painter.with_clip_rect(cell), ui, egui::pos2(cell.min.x + PAD, cy), &short, bg, fg);
-                    tip_check(cell, full.to_string(), &mut tooltip);
+                    tip_check(cell, &|| full.to_string(), &mut tooltip);
                 }
                 // 3. Turn / Session (cắt theo pixel, tooltip đầy đủ)
                 {
@@ -5663,7 +7043,7 @@ impl NhLogsApp {
                         font_mono.clone(),
                         text_color,
                     );
-                    tip_check(cell, format!("turn {} · session {}", turn.turn_id, turn.session_id), &mut tooltip);
+                    tip_check(cell, &|| format!("turn {} · session {}", turn.turn_id, turn.session_id), &mut tooltip);
                 }
                 // 3b. Session / Turn riêng (mặc định ẩn)
                 {
@@ -5671,13 +7051,13 @@ impl NhLogsApp {
                     if cell.width() > 0.0 {
                         let shown = elide_to_width(ui, &turn.session_id, font_mono.clone(), cell.width() - PAD * 2.0);
                         painter.with_clip_rect(cell).text(egui::pos2(cell.min.x + PAD, cy), egui::Align2::LEFT_CENTER, shown, font_mono.clone(), text_color);
-                        tip_check(cell, turn.session_id.clone(), &mut tooltip);
+                        tip_check(cell, &|| turn.session_id.clone(), &mut tooltip);
                     }
                     let cell = cell_of_id("turn");
                     if cell.width() > 0.0 {
                         let shown = elide_to_width(ui, &turn.turn_id, font_mono.clone(), cell.width() - PAD * 2.0);
                         painter.with_clip_rect(cell).text(egui::pos2(cell.min.x + PAD, cy), egui::Align2::LEFT_CENTER, shown, font_mono.clone(), text_color);
-                        tip_check(cell, turn.turn_id.clone(), &mut tooltip);
+                        tip_check(cell, &|| turn.turn_id.clone(), &mut tooltip);
                     }
                 }
                 // 4. Số request
@@ -5740,7 +7120,7 @@ impl NhLogsApp {
                     );
                     tip_check(
                         cell,
-                        format!(
+                        &|| format!(
                             "Input: {} · Output: {} · Cache: {}",
                             format::format_number(turn.input_tokens),
                             format::format_number(turn.output_tokens),
@@ -5783,7 +7163,7 @@ impl NhLogsApp {
                     if let Some(b) = badge::turn_error_stage_badge(turn) {
                         let (bg, fg) = variant_colors(b.variant, dark);
                         bx += badge_paint_at(&cp, ui, egui::pos2(bx, cy), &b.label, bg, fg) + 5.0;
-                        tip_check(cell, b.title.clone(), &mut tooltip);
+                        tip_check(cell, &|| b.title.clone(), &mut tooltip);
                     }
                     if turn.drift_count.unwrap_or(0) > 0 {
                         let (bg, fg) = variant_colors(BadgeVariant::Warning, dark);
@@ -5867,11 +7247,44 @@ impl NhLogsApp {
                         ui.label("Đang tải request con…");
                     }
                 }
+                // perffix-b: CHỈ hàng đang mở rộng mới ghi chiều cao đo
+                // được cho frame sau; hàng thường không chạm vào
+                // pending_expanded_height nữa (trước đây hàng thường kế
+                // tiếp ghi đè về 26px làm tops[] thiếu chiều cao mở rộng
+                // và cửa sổ vẽ có thể cắt hàng thật ngay sau đó).
+                if expanded {
+                    pending_expanded_height = Some((ui.cursor().min.y - row_top_y).max(ROW_H + 1.0));
+                }
             }
+            {
+                let total_tops_h = if tops.is_empty() {
+                    0.0
+                } else {
+                    tops[tops.len() - 1] + heights[tops.len() - 1]
+                };
+                let drawn_end_y = if draw.end < tops.len() {
+                    tops[draw.end]
+                } else {
+                    total_tops_h
+                };
+                if drawn_end_y < total_tops_h {
+                    ui.allocate_exact_size(
+                        egui::vec2(total_w, total_tops_h - drawn_end_y),
+                        egui::Sense::hover(),
+                    );
+                }
+            }
+            debug_assert_eq!(drawn, self.rows_formatted_last_frame);
             if let Some(tip) = tooltip {
                 paint_table_tooltip(ui, &tip, pointer_pos, text_color);
             }
-        });
+            })
+        .inner;
+        // perffix-b: không có hàng mở rộng được vẽ frame này
+        // (pending = None) thì giữ nguyên chiều cao đã biết —
+        // next_expanded_height lo phần giữ + chặn sàn nhịp.
+        self.turn_expanded_height =
+            next_expanded_height(self.turn_expanded_height, pending_expanded_height, ROW_H + 1.0);
         if apply_col_resize(&mut self.cfg.turn_cols, TURN_COLS, resize_events) {
             self.state_dirty = true;
         }
@@ -6313,7 +7726,7 @@ impl NhLogsApp {
     fn render_toast_window(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.toasts
-            .retain(|c| now.duration_since(c.created) < Duration::from_secs(10));
+            .retain(|c| now.duration_since(c.created) < TOAST_TTL);
         // v0.1.18: viewport toast được show MỖI frame để tồn tại thường
         // trực; builder luôn visible=false (tạo ẩn ngay từ đầu) và việc
         // hiện/ẩn đi qua ViewportCommand::Visible. Bản cũ chỉ show khi
@@ -6462,9 +7875,12 @@ impl NhLogsApp {
                 });
                 ui.label(RichText::new("Token GitHub để nút Cập nhật tải bản mới từ repo private nh-logs. Tạo tại github.com → Settings → Developer settings → Fine-grained tokens: chỉ chọn repo nh-logs, quyền Contents: Read-only. Dán vào là tự lưu, không cần bấm Lưu.").size(11.0).color(ui.visuals().weak_text_color()));
                 if self.cfg.github_token != self.saved_github_token {
+                    // F7: không lưu ngay mỗi ký tự — đánh dấu dirty để
+                    // cổng 500ms trong sync_persisted_state (và on_exit)
+                    // ghi xuống đĩa; saved_* chỉ còn là mốc so sánh.
                     self.saved_github_token = self.cfg.github_token.clone();
-                    let _ = crate::config::save(&self.cfg);
-                    crate::log::line("github token saved from settings");
+                    self.state_dirty = true;
+                    crate::log::line("github token changed (settings)");
                     if matches!(self.update_state, UpdateState::Failed(_)) {
                         self.update_state = UpdateState::Idle;
                     }
@@ -6515,9 +7931,11 @@ impl NhLogsApp {
                     self.cfg.translate_ai_protocol.clone(),
                 );
                 if translate_cfg_now != self.saved_translate_cfg {
+                    // F7: cùng cổng 500ms như token GitHub — đổi là đánh
+                    // dấu dirty, sync_persisted_state/on_exit ghi đĩa.
                     self.saved_translate_cfg = translate_cfg_now;
-                    let _ = crate::config::save(&self.cfg);
-                    crate::log::line("translate settings saved from settings");
+                    self.state_dirty = true;
+                    crate::log::line("translate settings changed (settings)");
                 }
                 ui.separator();
                 ui.checkbox(&mut self.cfg.toast_on_final_error, "Toast khi có request lỗi cuối (final_error)");
