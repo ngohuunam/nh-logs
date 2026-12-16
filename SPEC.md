@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.27**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.28**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -330,7 +330,11 @@ Poll dự phòng 10 giây khi đang mất kết nối giữ nguyên như trên.
   đề cột để tăng/giảm độ rộng (kẹp 40–700px), bấm đúp mép về mặc
   định; độ rộng được nhớ. Cột co giãn hấp thụ phần thừa trừ khi đã
   được kéo thành độ rộng cố định, khi đó bảng cuộn ngang lúc tràn.
-- **Phân trang:** phía server, 25/50/100 dòng mỗi trang. Chỉ báo tải
+- **Phân trang:** phía server, 25/50/100 dòng mỗi trang; mặc định
+  25 dòng/trang (page25-a). Config cũ ghi sẵn 50 mà người dùng chưa
+  từng tự chọn ở UI (cờ `page_size_chosen` còn false) được migrate
+  một lần sang 25 khi nạp và lưu lại; giá trị khác 50 hoặc 50 đã chọn
+  tay giữ nguyên. Chỉ báo tải
   lại nằm ở thanh phân trang cố định để bảng không xê dịch khi có bản
   ghi mới. Cuộn bảng không bị kéo về hàng đang chọn.
 - **Phím tắt:** Ctrl+F tìm kiếm, F5/Ctrl+R tải lại, Space tạm
@@ -484,7 +488,7 @@ Thư mục cấu hình: `%APPDATA%\nh-logs\` trên Windows;
   lượt đang mở rộng), `detail_width`, `req_cols`/`turn_cols` (hiện/ẩn
   và độ rộng cột), `known_clients`, `live_on`, hình học cửa sổ,
   `mini_mode`, `changelog_seen_version` (mặc định rỗng), token cập nhật, cấu hình
-  dịch (nhà cung cấp, URL, key, model, giao thức). `src/config.rs` đặt mặc định 50 dòng,
+  dịch (nhà cung cấp, URL, key, model, giao thức). `src/config.rs` đặt mặc định 25 dòng/trang,
   `requests`, `1h`, `auto`, LIVE và toast bật, mini và khởi động ẩn tắt.
   Trường `selection_mode` dùng chung cho các tab Requests, nhận giá trị
   `sticky_row` (Dính hàng, mặc định nếu cấu hình cũ thiếu trường này)

@@ -1244,3 +1244,43 @@ nhật lỗi đỏ lần trước chưa rõ nguyên nhân.
   trông vào bản ghi gộp 500ms, phần <500ms cuối có thể chưa ghi.
   Không đổi code/hành vi; rename nguyên tử trên Windows vẫn
   NOT_VERIFIED như §50.
+
+### Phát hành v0.1.27 (2026-12-16)
+
+Chuỗi tối ưu F1–F9 verdict PASS (perffix-a..h), owner duyệt
+render + lệnh cắt 2026-12-16 09:50 +07. Bump một lần
+0.1.26→0.1.27, CHANGELOG chốt v0.1.27, SPEC version cập nhật.
+Test local 136/136, windows-gnu 0 lỗi. Push base
+8bea912e687ed5f6f3481b1af3d29d1b134e86e0, commit/tag
+9a7854a7fe9e0d8675a4b62df9c9429152128c16. CI completed/success.
+Asset nh-logs-v0.1.27-windows-x64.exe 4.288.512 bytes, sha256
+93ed539efb9a4ee7448f1decdcdb3ca15721f68f301f366d0da1698c9872d1af.
+Release: https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.27
+Mở: panel cố định vị trí gọi 2 API/record khi trôi — thiết kế
+kênh SSE detail riêng đã trình, chờ owner duyệt triển khai.
+Chưa kiểm chứng: Windows thật + daemon thật.
+
+## 52. Mặc định 25 hàng/trang (page25-a, chưa phát hành)
+
+- Lệnh owner 2026-12-16 10:59 +07: mặc định 25 hàng/trang.
+  `default_page_size()` 50→25 trong `src/config.rs`.
+- Kiểm tra UI: ĐÃ có UI chọn page_size (thanh phân trang
+  `render_pagination` và ô "Số dòng/trang" trong Cấu hình, đều
+  25/50/100), nên không đổi thẳng mọi 50: thêm cờ serde
+  `page_size_chosen` (default false = chưa từng chọn tay). Migration
+  một lần `migrate_page_size_to_25` trong `load()`: chỉ khi cờ false
+  VÀ `page_size==50` (giá trị mặc định cũ đã ghi ra đĩa) mới chuyển
+  25, đặt cờ true và lưu lại config. Giá trị khác 50 giữ nguyên; 50
+  đã chọn tay (cờ true) giữ nguyên. Hai điểm UI đổi page_size đặt
+  cờ true (ngay cả chọn lại đúng 50).
+- Test: thêm 5 test config (mặc định 25; thiếu trường → 25; 50 chưa
+  chọn → migrate đúng một lần sang 25; 25/100 giữ nguyên; 50 đã chọn
+  giữ nguyên). `cargo test --release` 141/141 PASS (136 cũ + 5 mới).
+- Render Xvfb + stub `STUB_ITEMS=120`, config cũ `page_size=50`
+  (không cờ) đặt `changelog_seen_version` để không mở modal:
+  ảnh `results/page25-a-render-25rows.png` tự xem — bảng hiện đúng
+  25 hàng, selector "25 dòng/trang", "Trang 1 / 5" (tổng 120);
+  config trên đĩa sau khi chạy: `page_size=25`,
+  `page_size_chosen=true`. Lần render đầu modal Changelog che bảng
+  và preset 1h chỉ còn 5 hàng nên chụp lại như trên.
+- Không commit/push/bump/tag/release. NOT_VERIFIED: Windows thật.

@@ -9,6 +9,18 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.28 — 2026-12-16
+
+### Mặc định số dòng/trang
+
+- Mặc định số dòng mỗi trang đổi 50 → 25 (page25-a, theo lệnh owner
+  2026-12-16). UI đã có sẵn chỗ chọn 25/50/100 ở thanh phân trang và
+  trong Cấu hình nên thêm cờ `page_size_chosen` (serde default false):
+  config cũ `page_size=50` chưa có cờ được migrate một lần sang 25 khi
+  nạp rồi lưu lại, đặt cờ true; chọn tay ở UI đặt cờ true nên về sau
+  giữ nguyên lựa chọn. Giá trị khác 50 giữ nguyên; config thiếu
+  trường dùng mặc định 25 (xem M1-REPORT §52).
+
 ## v0.1.27 — 2026-12-16
 
 ### Hiệu năng

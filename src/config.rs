@@ -97,6 +97,13 @@ pub struct Config {
     pub base_url: String,
     #[serde(default = "default_page_size")]
     pub page_size: i64,
+    /// true = người dùng đã tự chọn số dòng/trang ở UI (thanh phân trang
+    /// hoặc Cấu hình). false/thiếu = chưa từng chọn — `page_size` khi đó
+    /// có thể chỉ là mặc định cũ 50 đã ghi ra đĩa. Migration một lần
+    /// (page25-a) chỉ đổi 50→25 khi cờ này còn false; xem
+    /// `migrate_page_size_to_25`.
+    #[serde(default)]
+    pub page_size_chosen: bool,
     /// "auto" | "light" | "dark"
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -212,7 +219,7 @@ fn default_base_url() -> String {
     "http://127.0.0.1:8000".to_string()
 }
 fn default_page_size() -> i64 {
-    50
+    25
 }
 fn default_translate_ai_protocol() -> String {
     "chat".to_string()
@@ -233,6 +240,7 @@ impl Default for Config {
             selection_mode: SelectionMode::default(),
             base_url: default_base_url(),
             page_size: default_page_size(),
+            page_size_chosen: false,
             theme: default_theme(),
             admin_token: String::new(),
             toast_on_final_error: true,
@@ -296,10 +304,33 @@ pub fn config_path() -> PathBuf {
 
 /// Đọc config; thiếu file -> tạo file mặc định rồi trả mặc định.
 /// Lỗi parse -> dùng mặc định (không crash), giữ nguyên file lỗi.
+/// Migration một lần page25-a: mặc định đổi 50→25, nhưng config cũ đã
+/// ghi sẵn `page_size: 50` ra đĩa nên đổi default thôi chưa đủ. Chỉ
+/// migrate khi người dùng CHƯA từng tự chọn (cờ `page_size_chosen`
+/// false — config cũ thiếu trường này) mà giá trị lại đúng mặc định cũ
+/// 50: chuyển 25 và đặt cờ true để migration chạy đúng một lần, không
+/// đè lựa chọn sau này. Giá trị khác 50, hoặc đã có cờ, giữ nguyên.
+/// Trả true nếu có thay đổi (caller lưu lại config đã migrate).
+pub fn migrate_page_size_to_25(cfg: &mut Config) -> bool {
+    if !cfg.page_size_chosen && cfg.page_size == 50 {
+        cfg.page_size = 25;
+        cfg.page_size_chosen = true;
+        true
+    } else {
+        false
+    }
+}
+
 pub fn load() -> Config {
     let path = config_path();
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Ok(text) => {
+            let mut cfg: Config = serde_json::from_str(&text).unwrap_or_default();
+            if migrate_page_size_to_25(&mut cfg) {
+                let _ = save(&cfg);
+            }
+            cfg
+        }
         Err(_) => {
             let cfg = Config::default();
             let _ = save(&cfg);
@@ -319,4 +350,57 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_page_size_is_25() {
+        assert_eq!(default_page_size(), 25);
+        let cfg = Config::default();
+        assert_eq!(cfg.page_size, 25);
+        assert!(!cfg.page_size_chosen);
+    }
+
+    #[test]
+    fn missing_page_size_defaults_to_25() {
+        let cfg: Config = serde_json::from_str("{}").expect("parse empty config");
+        assert_eq!(cfg.page_size, 25);
+        assert!(!cfg.page_size_chosen);
+    }
+
+    #[test]
+    fn legacy_50_without_flag_migrates_to_25_once() {
+        let mut cfg: Config =
+            serde_json::from_str(r#"{"page_size":50}"#).expect("parse legacy config");
+        assert!(!cfg.page_size_chosen, "config cũ thiếu cờ");
+        assert!(migrate_page_size_to_25(&mut cfg), "50 chưa chọn phải migrate");
+        assert_eq!(cfg.page_size, 25);
+        assert!(cfg.page_size_chosen, "đặt cờ để chỉ migrate một lần");
+        assert!(!migrate_page_size_to_25(&mut cfg), "chạy lại không đổi nữa");
+        assert_eq!(cfg.page_size, 25);
+    }
+
+    #[test]
+    fn legacy_other_page_sizes_are_kept() {
+        for ps in [25i64, 100] {
+            let mut cfg: Config = serde_json::from_str(&format!(r#"{{"page_size":{ps}}}"#))
+                .expect("parse legacy config");
+            assert!(!migrate_page_size_to_25(&mut cfg), "{ps} phải giữ nguyên");
+            assert_eq!(cfg.page_size, ps);
+            assert!(!cfg.page_size_chosen);
+        }
+    }
+
+    #[test]
+    fn explicitly_chosen_50_is_kept() {
+        let mut cfg: Config =
+            serde_json::from_str(r#"{"page_size":50,"page_size_chosen":true}"#)
+                .expect("parse config đã chọn 50");
+        assert!(!migrate_page_size_to_25(&mut cfg), "đã chọn tay thì giữ 50");
+        assert_eq!(cfg.page_size, 50);
+        assert!(cfg.page_size_chosen);
+    }
 }

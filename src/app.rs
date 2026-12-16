@@ -6042,6 +6042,7 @@ impl NhLogsApp {
                         for ps in [25i64, 50, 100] {
                             if ui.selectable_value(&mut self.page_size, ps, ps.to_string()).changed() {
                                 self.cfg.page_size = self.page_size;
+                                self.cfg.page_size_chosen = true;
                                 let _ = crate::config::save(&self.cfg);
                                 self.apply_filter_change();
                             }
@@ -7865,7 +7866,9 @@ impl NhLogsApp {
                         .selected_text(format!("{}", self.cfg.page_size))
                         .show_ui(ui, |ui| {
                             for ps in [25i64, 50, 100] {
-                                ui.selectable_value(&mut self.cfg.page_size, ps, ps.to_string());
+                                if ui.selectable_value(&mut self.cfg.page_size, ps, ps.to_string()).changed() {
+                                    self.cfg.page_size_chosen = true;
+                                }
                             }
                         });
                     ui.end_row();
