@@ -1284,3 +1284,47 @@ Chưa kiểm chứng: Windows thật + daemon thật.
   `page_size_chosen=true`. Lần render đầu modal Changelog che bảng
   và preset 1h chỉ còn 5 hàng nên chụp lại như trên.
 - Không commit/push/bump/tag/release. NOT_VERIFIED: Windows thật.
+
+### Phát hành v0.1.28 (2026-12-16)
+
+Mặc định 25 hàng/trang + migration một lần (page25-a verdict
+PASS), owner duyệt render + lệnh cắt 2026-12-16 12:06 +07.
+Bump một lần 0.1.27→0.1.28, CHANGELOG chốt v0.1.28, SPEC
+version cập nhật. Test local 141/141, windows-gnu 0 lỗi.
+Push base 9a7854a7fe9e0d8675a4b62df9c9429152128c16, commit/tag
+7e52e29102605a669bc0a51494f363cd4741d511. CI completed/success.
+Asset nh-logs-v0.1.28-windows-x64.exe 4.289.024 bytes, sha256
+5bb7518ab51f5d6386e6190f7dea0eb3f24242fe5e30d9bed4a218f881a94ecf.
+Release: https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.28
+
+### Sửa phân trang không tải (pagefix-a, chưa phát hành)
+
+- Nguyên nhân gốc: `start_tab_load` (src/app.rs) áp
+  `MAX_CONCURRENT_LOADS = 2` cho cả `LoadKind::Manual`. Khi hai lần tải
+  Auto/Background còn đang chạy, bấm Trang sau/trước hoặc đổi
+  25/50/100 dòng/trang chỉ được đẩy vào `queued_loads`; UI đổi nhãn
+  trang/cỡ trang và hiện "Đang tải lại..." nhưng không gửi GET cho
+  truy vấn tay mới. Tái hiện bằng stub Xvfb: (a) LIVE + 2 tab + stub trễ
+  4s — sau reset, bấm Trang sau không có GET nào trong 1s, ảnh
+  `results/evidence/pagefix-a-before-next-saturated.png` cho thấy "Trang
+  2 / 5" + "Đang tải lại..." nhưng bảng vẫn dữ liệu trang 1; (b) bấm
+  Tải lại 2 lần (đủ trần) rồi chọn 100 — ảnh
+  `results/evidence/pagefix-a-before-pagesize100-queued.png` cho thấy
+  "100 dòng/trang" và "Đang tải lại..." mà không có GET
+  `page_size=100`; stats lưu cạnh ảnh trong `results/evidence/`.
+- Sửa tối thiểu: thêm `load_gate(LoadKind, in_flight)` — chỉ
+  Auto/Background bị xếp hàng khi chạm trần; Manual luôn `StartNow`,
+  đồng thời `start_tab_load` xóa mọi yêu cầu cũ cùng tab khỏi
+  `queued_loads` khi bắt đầu tải tay để lần mới nhất thắng. Thêm test
+  hồi quy `manual_load_never_waits_in_queue_at_concurrency_cap`.
+- Kiểm chứng sau sửa: `cargo test --release` 142/142 PASS (141 cũ + 1
+  mới). Do đĩa đầy (ENOSPC khi build test vào target shared), lần chạy
+  test/build dùng `CARGO_TARGET_DIR=/dev/shm/nh-logs-target`; không xóa
+  target shared. Kịch bản bão 2 tải chạy dở: chọn 25 phát ngay GET
+  `page=1&page_size=25` (stats 2 GET `page_size=100` → thêm GET 25);
+  bấm Trang sau phát ngay GET `page=2&page_size=25`. Render Xvfb
+  `STUB_ITEMS=120`, ảnh `results/pagefix-a-render-page2.png` ("Trang 2 /
+  5", 25 dòng/trang, bảng trang 2) và
+  `results/pagefix-a-render-100rows.png` ("Trang 1/2", "100
+  dòng/trang", bảng có dữ liệu) đã tự xem.
+- Không commit/push/bump/tag/release. NOT_VERIFIED: Windows thật.

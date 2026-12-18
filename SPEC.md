@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.28**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.29**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -181,8 +181,12 @@ thiếu sự kiện mới. Facets đi kèm
 đúng lần tải đã gộp. Health không gọi theo mỗi lần tải tự động (chỉ tải
 tay và lần tải đầu khi khởi động). Thao tác tay (Tải lại, đổi lọc/trang,
 đổi tab, phím tắt) vẫn tải ngay, không bị cổng 2 giây chặn; thế hệ tải
-mới nhất vẫn thắng. Tổng số lần tải bảng đồng thời toàn ứng dụng tối đa
-2; quá trần thì xếp hàng gộp theo tab, lần mới nhất thắng.
+mới nhất vẫn thắng. Tổng số lần tải bảng tự động/nền đồng thời toàn ứng
+dụng tối đa 2; quá trần thì chỉ Auto/Background xếp hàng gộp theo tab,
+lần mới nhất thắng. Tải tay (phân trang, đổi cỡ trang, Tải lại, đổi
+lọc/tab) không bao giờ bị trần đồng thời đưa vào hàng đợi: luôn bắn
+ngay, bỏ yêu cầu cũ cùng tab còn xếp hàng để lần tay mới nhất thắng
+(pagefix-a).
 
 `should_fallback_poll` và vòng cập nhật trong `src/app.rs` chỉ cho phép
 tải dự phòng khi LIVE bật, không tạm dừng, trạng thái khác `Connected`,
@@ -336,7 +340,10 @@ Poll dự phòng 10 giây khi đang mất kết nối giữ nguyên như trên.
   một lần sang 25 khi nạp và lưu lại; giá trị khác 50 hoặc 50 đã chọn
   tay giữ nguyên. Chỉ báo tải
   lại nằm ở thanh phân trang cố định để bảng không xê dịch khi có bản
-  ghi mới. Cuộn bảng không bị kéo về hàng đang chọn.
+  ghi mới. Cuộn bảng không bị kéo về hàng đang chọn. Bấm Trang
+  sau/trang trước hoặc đổi 25/50/100 dòng/trang là tải tay, luôn gửi
+  request ngay kể cả khi Auto/Background đang chạy đủ trần 2
+  (pagefix-a).
 - **Phím tắt:** Ctrl+F tìm kiếm, F5/Ctrl+R tải lại, Space tạm
   dừng/tiếp tục LIVE, 1/2 chuyển chế độ, ↑/↓ chọn hàng, Esc đóng panel,
   Ctrl+E xuất CSV, F9 chế độ thu nhỏ, Ctrl+T tab mới, Ctrl+W đóng

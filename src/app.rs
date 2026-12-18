@@ -695,9 +695,9 @@ mod f5_wake_tests {
 #[cfg(test)]
 mod tab_live_tests {
     use super::{
-        auto_load_decision, facets_should_fetch, load_decision, Duration, GateDecision, Instant,
-        LoadKind, LiveAction, LogFacets, LogRequestItem, LogTurnItem, ReconnectSignal,
-        ReconnectTracker, RequestLoggedEvent, Tab, ViewMode, FACETS_TTL,
+        auto_load_decision, facets_should_fetch, load_decision, load_gate, Duration, GateDecision,
+        Instant, LoadGate, LoadKind, LiveAction, LogFacets, LogRequestItem, LogTurnItem,
+        ReconnectSignal, ReconnectTracker, RequestLoggedEvent, Tab, ViewMode, FACETS_TTL,
         MAX_CONCURRENT_LOADS,
     };
 
@@ -986,6 +986,20 @@ mod tab_live_tests {
         tab.finish_load(false);
         assert!(tab.take_auto_load(t0 + Duration::from_secs(10)));
         assert!(!tab.auto_pending);
+    }
+
+    #[test]
+    fn manual_load_never_waits_in_queue_at_concurrency_cap() {
+        // Hồi quy pagefix-a: tải tay phân trang/đổi page_size phải luôn
+        // vượt trần đồng thời và bắn ngay; chỉ auto/background xếp hàng.
+        assert_eq!(load_gate(LoadKind::Manual, 0), LoadGate::StartNow);
+        assert_eq!(load_gate(LoadKind::Manual, MAX_CONCURRENT_LOADS - 1), LoadGate::StartNow);
+        assert_eq!(load_gate(LoadKind::Manual, MAX_CONCURRENT_LOADS), LoadGate::StartNow);
+        assert_eq!(load_gate(LoadKind::Manual, MAX_CONCURRENT_LOADS + 5), LoadGate::StartNow);
+        assert_eq!(load_gate(LoadKind::Auto, MAX_CONCURRENT_LOADS - 1), LoadGate::StartNow);
+        assert_eq!(load_gate(LoadKind::Auto, MAX_CONCURRENT_LOADS), LoadGate::Queue);
+        assert_eq!(load_gate(LoadKind::Background, MAX_CONCURRENT_LOADS - 1), LoadGate::StartNow);
+        assert_eq!(load_gate(LoadKind::Background, MAX_CONCURRENT_LOADS), LoadGate::Queue);
     }
 
     #[test]
@@ -1822,6 +1836,22 @@ impl LoadKind {
             Self::Auto => 2,
             Self::Background => 1,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadGate {
+    StartNow,
+    Queue,
+}
+
+/// Tải tay (phân trang, đổi page_size, Tải lại, đổi lọc/tab) không bao giờ
+/// bị trần đồng thời nuốt vào hàng đợi; chỉ Auto/Background mới xếp hàng.
+fn load_gate(kind: LoadKind, in_flight: usize) -> LoadGate {
+    if kind == LoadKind::Manual || in_flight < MAX_CONCURRENT_LOADS {
+        LoadGate::StartNow
+    } else {
+        LoadGate::Queue
     }
 }
 
@@ -3361,9 +3391,15 @@ impl NhLogsApp {
     /// hàng gộp theo tab (lần mới nhất thắng). Quyết định throttle tự
     /// động nằm ở try_dispatch_auto; tải tay/tải nền đi thẳng qua đây.
     fn start_tab_load(&mut self, idx: usize, kind: LoadKind, now: Instant) {
-        if self.in_flight_loads >= MAX_CONCURRENT_LOADS {
+        if load_gate(kind, self.in_flight_loads) == LoadGate::Queue {
             self.enqueue_load(self.tabs[idx].uid, kind);
             return;
+        }
+        if kind == LoadKind::Manual {
+            // Tải tay mới nhất thắng: bỏ mọi yêu cầu cũ cùng tab còn trong
+            // hàng đợi để nó không bắn thêm một lượt trùng sau đó.
+            let uid = self.tabs[idx].uid;
+            self.queued_loads.retain(|(u, _)| *u != uid);
         }
         self.spawn_tab_load(idx, kind, now);
     }

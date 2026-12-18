@@ -9,6 +9,21 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.29 — 2026-12-18
+
+### Sửa phân trang không tải khi có tải nền chạy dở
+
+- Bấm Trang sau/Trang trước hoặc đổi 25/50/100 dòng/trang không còn
+  bị kẹt trong hàng đợi khi đã có 2 lần tải bảng tự động/nền đang chạy
+  (pagefix-a). Trước sửa, `start_tab_load` áp trần đồng thời
+  `MAX_CONCURRENT_LOADS = 2` cho cả tải tay nên chỉ xếp
+  `(uid, LoadKind)` vào `queued_loads`, trong khi UI đã đổi trang/số
+  dòng và hiện "Đang tải lại..." nhưng không có GET mới nào được bắn.
+  Nay chỉ Auto/Background mới xếp hàng; tải tay (phân trang, đổi
+  cỡ trang, Tải lại, lọc/tab) luôn bắt đầu ngay, đồng thời bỏ yêu cầu
+  cũ cùng tab còn trong hàng đợi để lần tay mới nhất thắng. Thêm test
+  hồi quy khóa cổng này; `cargo test --release` 142/142 PASS.
+
 ## v0.1.28 — 2026-12-16
 
 ### Mặc định số dòng/trang
