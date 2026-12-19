@@ -2,7 +2,7 @@
 
 Đặc tả kỹ thuật của nh-logs, ứng dụng desktop native xem màn hình Logs
 của NH Router. Tài liệu này mô tả hành vi của mã nguồn trong cây này
-(**v0.1.29**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
+(**v0.1.30**) và là hợp đồng tham chiếu cho việc phát triển, kiểm chứng
 và bảo trì. Lịch sử thay đổi theo phiên bản: [CHANGELOG.md](CHANGELOG.md).
 Hướng dẫn cài đặt, build và vận hành: [README.md](README.md).
 
@@ -92,10 +92,23 @@ client; chọn nhiều thì báo giới hạn thay vì xuất sai dữ liệu.
 
 Khi khởi động, ứng dụng chỉ lấy một trang Requests mới nhất (yêu cầu
 200 hàng, không mốc thời gian hay bộ lọc) khi `known_clients` còn trống;
-đã nhớ client thì không tải lại trang này. ID và tên được gộp theo
-`client_id` vào `known_clients`. Các trang Requests và Lượt tiếp tục bổ sung danh sách.
-Không đọc danh sách quản trị client. Client chưa từng xuất hiện trong các
-trang này hoặc bộ nhớ cấu hình có thể chưa hiện trong menu.
+đã nhớ client thì không tải lại trang này (F6 giữ nguyên). Mỗi lần mở
+dropdown Client, ứng dụng cũng discover một trang Requests không lọc
+client (page 1, `page_size=200` như F6) ở thread nền, gộp ID và tên theo
+`client_id` vào `known_clients`; tối đa một lần mỗi 60 giây và không
+chặn giao diện. Ngay cạnh dropdown Client có nút icon làm mới (tooltip
+“Cập nhật danh sách client”): bấm tay discover ngay, bỏ throttle 60 giây
+(dùng lại đúng truy vấn discover trên, không gọi `/api/clients`), ghi mốc
+mới cho throttle tự động; trong lúc chờ `Msg::Clients` nút bị disable và
+đổi nhãn, lỗi discover hiện ngắn gọn dưới bộ lọc nâng cao (không nuốt im
+lặng). Đường mở dropdown không áp điều kiện `known_clients`
+trống. Mọi sự kiện SSE `request_logged` cũng ghi nhớ ngay client (id +
+tên) vào `known_clients` kể cả khi tab đang lọc không khớp, nên client
+mới phát request xuất hiện trong dropdown tức thì với 0 API thêm. Các
+trang Requests và Lượt tiếp tục bổ sung danh sách. Không đọc danh sách
+quản trị client (`/api/clients` không được gọi). Client chưa từng xuất
+hiện qua SSE, discover, trang Requests hoặc bộ nhớ cấu hình có thể chưa
+hiện trong menu.
 
 Với nhiều ID, truy vấn song song theo từng `client_id` (tối đa 6 mỗi đợt).
 Mỗi client lấy từ đầu đến `offset + limit` hoặc hết dữ liệu, chia trang
@@ -138,7 +151,10 @@ Watchdog của luồng đọc dùng ngưỡng im lặng 20 giây. Mỗi lần n�
 xin ticket mới, chờ lần lượt 1, 2, 4 rồi 8 giây giữa các lần lỗi và
 lặp ở mức 8 giây đến khi có lệnh dừng.
 
-Với `request_logged`, tab đang mở chỉ tự tải lại khi LIVE bật, không
+Với `request_logged`, app ghi client (`client_id` + `client_label` vào
+`known_clients`) ngay khi xử lý sự kiện, trước mọi xét tab/lọc, để
+dropdown Client có client mới mà không cần thêm API. Tab đang mở chỉ tự
+tải lại khi LIVE bật, không
 tạm dừng, ở trang 1 và ô tìm kiếm trống. Khi LIVE bật nhưng thiếu một
 trong các điều kiện còn lại, chỉ tăng pill “dòng mới”. LIVE tắt thì
 không tăng pill. Các yêu cầu tự tải đến trong khi đang tải được gộp
@@ -238,7 +254,9 @@ Poll dự phòng 10 giây khi đang mất kết nối giữ nguyên như trên.
   công / Đã cứu / Lỗi cuối / Cổng chặn), preset thời gian, chip triage,
   bộ lọc nâng cao (Leg, Cache, Loại, Client, Lớp lỗi, Tag). Lọc Client
   có nút tóm tắt, menu checkbox rộng 364px, tên dài rút gọn theo pixel
-  kèm tooltip. Ô tìm theo chuỗi con không phân biệt hoa thường và hai
+  kèm tooltip; nút icon refresh ngay cạnh dropdown (tooltip “Cập nhật
+  danh sách client”, bấm tay bỏ throttle 60 giây, disable + đổi nhãn khi
+  đang tải, lỗi hiện ngắn gọn dưới bộ lọc nâng cao). Ô tìm theo chuỗi con không phân biệt hoa thường và hai
   nút chọn/bỏ tất cả kết quả khớp nằm trên danh sách cuộn. Bỏ hết =
   “Tất cả” (không lọc). Mỗi tab lưu `client_ids`, đọc được `client_id`
   đơn cũ. Tên tự sinh ghi tối đa hai tên và số còn lại. Badge lỗi nền

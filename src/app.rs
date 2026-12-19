@@ -101,7 +101,7 @@ pub enum Msg {
         id: String,
         result: Result<LogDiagnosticsResponse, String>,
     },
-    Clients(Vec<(String, String)>),
+    Clients(Result<Vec<(String, String)>, String>),
     TagsList(Vec<String>),
     TagOp {
         id: String,
@@ -689,6 +689,149 @@ mod f5_wake_tests {
             next_repaint_delay(&WakeInputs { toast_expires_in: Some(Duration::ZERO), ..none() }),
             Some(MIN_REPAINT_DELAY)
         );
+    }
+}
+
+#[cfg(test)]
+mod client_refresh_tests {
+    use super::{
+        client_discover_allowed, client_discover_query, startup_discover_needed, Config, Duration,
+        Instant, NhLogsApp, RequestLoggedEvent, SseEvent, SseMsg, CLIENT_DISCOVER_THROTTLE,
+    };
+
+    fn app_with_known_client() -> NhLogsApp {
+        let cfg = Config {
+            base_url: "http://127.0.0.1:1".into(),
+            known_clients: vec![("old-client".into(), "Old Client".into())],
+            changelog_seen_version: crate::changelog::VERSION.to_string(),
+            ..Config::default()
+        };
+        NhLogsApp::new(cfg)
+    }
+
+    #[test]
+    fn sse_request_logged_notes_new_client_even_when_tab_filter_excludes_it() {
+        let mut app = app_with_known_client();
+        // Tab đang lọc CHỈ old-client, sự kiện mang client mới không khớp.
+        app.tabs[app.active].client_ids = vec!["old-client".into()];
+        app.live_on = false;
+        let ev = RequestLoggedEvent {
+            request_id: "req-clientref-new".into(),
+            client_id: "brand-new".into(),
+            client_label: "Brand New".into(),
+            ..Default::default()
+        };
+        app.handle_sse(SseMsg::Event(SseEvent::RequestLogged(ev)));
+        assert!(
+            app.cfg
+                .known_clients
+                .iter()
+                .any(|(id, label)| id == "brand-new" && label == "Brand New"),
+            "client mới qua SSE phải vào known_clients ngay kể cả không khớp lọc tab"
+        );
+        assert!(app.cfg.known_clients.iter().any(|(id, _)| id == "old-client"));
+
+        // Gộp known_clients: client đã có thì cập nhật nhãn, không nhân đôi.
+        app.note_clients(
+            [("brand-new", "Brand New v2"), ("third-client", "Third Client")].into_iter(),
+        );
+        assert_eq!(
+            app.cfg
+                .known_clients
+                .iter()
+                .filter(|(id, _)| id == "brand-new")
+                .count(),
+            1
+        );
+        assert!(app
+            .cfg
+            .known_clients
+            .iter()
+            .any(|(id, label)| id == "brand-new" && label == "Brand New v2"));
+        assert!(app
+            .cfg
+            .known_clients
+            .iter()
+            .any(|(id, label)| id == "third-client" && label == "Third Client"));
+    }
+
+    #[test]
+    fn dropdown_discover_throttled_once_per_60s_without_empty_gate() {
+        let t0 = Instant::now();
+        assert!(client_discover_allowed(None, t0));
+        assert!(!client_discover_allowed(Some(t0), t0));
+        assert!(!client_discover_allowed(Some(t0), t0 + Duration::from_secs(59)));
+        assert!(client_discover_allowed(
+            Some(t0),
+            t0 + CLIENT_DISCOVER_THROTTLE
+        ));
+
+        // App đã có known_clients (F6 khởi động sẽ bỏ qua) nhưng đường mở
+        // dropdown vẫn được phép discover lần đầu, rồi bị chặn 60s.
+        let mut app = app_with_known_client();
+        assert!(startup_discover_needed(&[]) );
+        assert!(!startup_discover_needed(&app.cfg.known_clients.clone()));
+        let start = Instant::now();
+        assert!(app.take_client_discover_slot(start));
+        assert!(!app.take_client_discover_slot(start + Duration::from_secs(30)));
+        assert!(!app.take_client_discover_slot(start + Duration::from_secs(59)));
+        assert!(app.take_client_discover_slot(start + CLIENT_DISCOVER_THROTTLE));
+        assert!(!app.take_client_discover_slot(
+            start + CLIENT_DISCOVER_THROTTLE + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn discover_query_is_unfiltered_page_200_and_startup_keeps_f6() {
+        let q = client_discover_query();
+        assert_eq!((q.page, q.page_size), (1, 200));
+        assert!(q.client_id.is_empty());
+        assert!(q.q.is_empty());
+        assert!(q.since_ts.is_none());
+        assert!(q.outcome.is_empty() && q.leg_id.is_empty() && q.tag.is_empty());
+        assert!(startup_discover_needed(&[]));
+        assert!(!startup_discover_needed(&[("a".into(), "A".into())]));
+    }
+
+    #[test]
+    fn manual_refresh_bypasses_throttle_and_loading_state_toggles() {
+        let mut app = app_with_known_client();
+        let t0 = Instant::now();
+        app.last_client_discover = Some(t0);
+        // Trong 60s đường tự động (mở dropdown) vẫn bị throttle...
+        assert!(!client_discover_allowed(
+            app.last_client_discover,
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!app.prepare_client_discover(t0 + Duration::from_secs(10), false));
+        assert!(!app.client_discover_loading);
+        // ...nhưng bấm tay (force=true) bỏ throttle, bật trạng thái tải.
+        assert!(app.prepare_client_discover(t0 + Duration::from_secs(10), true));
+        assert!(app.client_discover_loading);
+        assert_eq!(app.last_client_discover, Some(t0 + Duration::from_secs(10)));
+        // Đang tải thì nút bị disable: không nhận lượt mới.
+        assert!(!app.prepare_client_discover(t0 + Duration::from_secs(11), true));
+        // Msg::Clients Ok về -> tắt tải, gộp client mới.
+        app.finish_client_discover(Ok(vec![(
+            "manual-client".into(),
+            "Manual Client".into(),
+        )]));
+        assert!(!app.client_discover_loading);
+        assert!(app.client_discover_error.is_none());
+        assert!(app
+            .cfg
+            .known_clients
+            .iter()
+            .any(|(id, label)| id == "manual-client" && label == "Manual Client"));
+        // Lỗi discover -> tắt tải và giữ lỗi hiển thị (không nuốt im lặng).
+        assert!(app.prepare_client_discover(t0 + Duration::from_secs(12), true));
+        app.finish_client_discover(Err("mất kết nối stub".into()));
+        assert!(!app.client_discover_loading);
+        assert!(app
+            .client_discover_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("mất kết nối stub"));
     }
 }
 
@@ -3002,6 +3145,30 @@ impl Tab {
     }
 }
 
+/// clientref-a: chu kỳ tối thiểu giữa hai lần discover client khi mở
+/// dropdown Client — tối đa 1 lần/60s.
+const CLIENT_DISCOVER_THROTTLE: Duration = Duration::from_secs(60);
+
+/// clientref-a: truy vấn discover client — một trang Requests mới nhất,
+/// KHÔNG lọc client (page 1, page_size 200 như F6), không mốc thời gian.
+fn client_discover_query() -> LogQuery {
+    LogQuery { page: 1, page_size: 200, ..Default::default() }
+}
+
+/// clientref-a: throttle thuần cho discover khi mở dropdown — chưa từng
+/// chạy thì cho; đã chạy thì đủ 60s mới cho lại.
+fn client_discover_allowed(last: Option<Instant>, now: Instant) -> bool {
+    last.map_or(true, |t| {
+        now.saturating_duration_since(t) >= CLIENT_DISCOVER_THROTTLE
+    })
+}
+
+/// Khởi động giữ nguyên F6: chỉ discover khi known_clients còn trống.
+/// Đường mở dropdown bỏ điều kiện này (discover_clients_on_open).
+fn startup_discover_needed(known_clients: &[(String, String)]) -> bool {
+    known_clients.is_empty()
+}
+
 pub struct NhLogsApp {
     cfg: Config,
     tabs: Vec<Tab>,
@@ -3080,6 +3247,14 @@ pub struct NhLogsApp {
     /// Mốc snapshot `to_cfg` gần nhất (F7) — tách khỏi `last_state_save`
     /// để khoảng 500ms chưa ghi đĩa vẫn là một snapshot cho cả 2 cổng.
     last_state_snapshot: Instant,
+    /// clientref-a: mốc lần discover client gần nhất (khởi động F6 hoặc mở
+    /// dropdown) — throttle tối đa 1 lần/60s cho đường mở dropdown.
+    last_client_discover: Option<Instant>,
+    /// clientref-b: đang có lượt discover client chạy nền — nút refresh
+    /// disabled + đổi nhãn tới khi Msg::Clients về.
+    client_discover_loading: bool,
+    /// clientref-b: lỗi discover gần nhất, hiện ngắn gọn dưới bộ lọc nâng cao.
+    client_discover_error: Option<String>,
     /// v0.1.16: tự cập nhật từ GitHub Releases.
     update_state: UpdateState,
     /// Token GitHub đã lưu xuống đĩa gần nhất — ô nhập đổi là tự lưu
@@ -3243,6 +3418,9 @@ impl NhLogsApp {
             state_dirty: false,
             last_state_save: Instant::now(),
             last_state_snapshot: Instant::now(),
+            last_client_discover: None,
+            client_discover_loading: false,
+            client_discover_error: None,
             tx,
             rx,
             ctx_handle: Arc::new(Mutex::new(None)),
@@ -3572,26 +3750,105 @@ impl NhLogsApp {
     // F6 (perffix-g): chỉ chạy khi known_clients trống (đã nhớ client
     // thì không tải lại một trang chỉ để khôi phục cùng danh sách);
     // trang 200 thay vì 1000. Không kế thừa bất kỳ bộ lọc nào của tab.
-    fn discover_clients(&self) {
-        if !self.cfg.known_clients.is_empty() {
+    // clientref-a: đường KHỞI ĐỘNG giữ nguyên điều kiện chỉ-khi-trống;
+    // đường mở dropdown dùng spawn_client_discover trực tiếp, không qua
+    // điều kiện này.
+    fn discover_clients(&mut self) {
+        if !startup_discover_needed(&self.cfg.known_clients) || self.client_discover_loading {
             return;
         }
+        self.last_client_discover = Some(Instant::now());
+        self.client_discover_loading = true;
+        self.spawn_client_discover();
+    }
+
+    /// clientref-a: bắn một trang Requests mới nhất, KHÔNG lọc client
+    /// (page_size 200 như F6) ở thread nền rồi gộp vào known_clients qua
+    /// Msg::Clients. Dùng chung cho F6 khởi động, mở dropdown và nút refresh.
+    /// clientref-b: lỗi API được gửi về qua Msg::Clients(Err) để UI báo.
+    fn spawn_client_discover(&self) {
         let tx = self.tx.clone();
         let base = self.cfg.base_url.clone();
         let ctx = self.ctx_handle.clone();
         std::thread::spawn(move || {
-            let Ok(api) = ApiClient::new(&base) else { return };
-            let q = LogQuery { page: 1, page_size: 200, ..Default::default() };
-            if let Ok(page) = api.log_requests(&q) {
+            let result = (|| -> Result<Vec<(String, String)>, String> {
+                let api = ApiClient::new(&base)?;
+                let page = api.log_requests(&client_discover_query())?;
                 let mut seen = std::collections::HashSet::new();
-                let pairs = page.items.into_iter().filter(|r| seen.insert(r.client_id.clone()))
-                    .map(|r| (r.client_id, r.client_label)).collect();
-                let _ = tx.send(Msg::Clients(pairs));
-                if let Ok(slot) = ctx.lock() {
-                    if let Some(ctx) = slot.as_ref() { ctx.request_repaint(); }
-                }
+                let pairs = page
+                    .items
+                    .into_iter()
+                    .filter(|r| seen.insert(r.client_id.clone()))
+                    .map(|r| (r.client_id, r.client_label))
+                    .collect();
+                Ok(pairs)
+            })();
+            let _ = tx.send(Msg::Clients(result));
+            if let Ok(slot) = ctx.lock() {
+                if let Some(ctx) = slot.as_ref() { ctx.request_repaint(); }
             }
         });
+    }
+
+    /// clientref-b: chuẩn bị một lượt discover client. force=true là bấm
+    /// tay nên bỏ throttle 60s và luôn ghi mốc mới; đang tải thì trả false
+    /// (nút bị disable). Tách khỏi spawn để test khóa throttle + trạng thái.
+    fn prepare_client_discover(&mut self, now: Instant, force: bool) -> bool {
+        if self.client_discover_loading {
+            return false;
+        }
+        if !force && !self.take_client_discover_slot(now) {
+            return false;
+        }
+        if force {
+            self.last_client_discover = Some(now);
+        }
+        self.client_discover_error = None;
+        self.client_discover_loading = true;
+        true
+    }
+
+    /// clientref-b: bấm nút refresh -> discover ngay, bỏ throttle 60s.
+    fn refresh_clients_manual(&mut self) {
+        if !self.prepare_client_discover(Instant::now(), true) {
+            return;
+        }
+        self.spawn_client_discover();
+    }
+
+    /// clientref-a: mở dropdown Client -> discover một trang không lọc
+    /// client, throttle tối đa 1 lần/60s, không chặn UI. Bỏ điều kiện
+    /// chỉ-khi-trống cho đường này (khởi động vẫn giữ F6).
+    fn discover_clients_on_open(&mut self) {
+        if !self.prepare_client_discover(Instant::now(), false) {
+            return;
+        }
+        self.spawn_client_discover();
+    }
+
+    /// clientref-b: Msg::Clients về -> tắt trạng thái tải; Ok thì gộp
+    /// client, Err thì giữ lỗi ngắn gọn để UI hiện (không nuốt im lặng).
+    fn finish_client_discover(&mut self, result: Result<Vec<(String, String)>, String>) {
+        self.client_discover_loading = false;
+        match result {
+            Ok(pairs) => {
+                self.client_discover_error = None;
+                self.note_clients(pairs.iter().map(|(id, label)| (id.as_str(), label.as_str())));
+            }
+            Err(e) => {
+                self.client_discover_error = Some(head_truncate(&e, 160));
+            }
+        }
+    }
+
+    /// Lấy suất throttle 60s cho discover khi mở dropdown; trả true nếu
+    /// được phép chạy và ghi mốc ngay (giữ nguyên mốc cũ nếu bị chặn).
+    fn take_client_discover_slot(&mut self, now: Instant) -> bool {
+        if !client_discover_allowed(self.last_client_discover, now) {
+            return false;
+        }
+        self.last_client_discover = Some(now);
+        true
     }
 
     fn load_tags_list(&self) {
@@ -3830,6 +4087,14 @@ impl NhLogsApp {
                         // `prompt`/`session` truoc moi quyet dinh - thieu
                         // bundle giu nguyen phang (fallback throttle).
                         let item = item.normalize_with_bundle();
+                        // clientref-a: mọi request_logged đều ghi nhớ client
+                        // (id + tên) vào known_clients ngay, kể cả tab đang
+                        // lọc loại client này — dropdown có client mới ngay,
+                        // 0 API thêm.
+                        self.note_clients(std::iter::once((
+                            item.client_id.as_str(),
+                            item.client_label.as_str(),
+                        )));
                         // sseins-a — tab nền: payload đủ + khớp chắc chắn +
                         // đã load trang 1 -> chèn dòng tại chỗ và giữ badge
                         // lỗi chưa xem; dirty KHÔNG đặt thêm cho sự kiện
@@ -4995,8 +5260,8 @@ impl eframe::App for NhLogsApp {
                         self.pending_diag = Some((id, result));
                     }
                 }
-                Msg::Clients(pairs) => {
-                    self.note_clients(pairs.iter().map(|(id, label)| (id.as_str(), label.as_str())));
+                Msg::Clients(result) => {
+                    self.finish_client_discover(result);
                 }
                 Msg::TagsList(tags) => {
                     self.all_tags = tags;
@@ -5823,9 +6088,32 @@ impl NhLogsApp {
         let label = elide_to_width(ui, &title, font.clone(), 222.0);
         let button = ui.add_sized([252.0, 24.0], egui::Button::new(format!("{label}  ▾")))
             .on_hover_text(title);
+        // clientref-b: nút refresh cạnh dropdown Client — bấm là discover
+        // ngay, bỏ throttle 60s; đang tải thì disable + đổi nhãn tới khi
+        // Msg::Clients về. Dùng ↻ (U+21BB) vì Inter có glyph, ⟳ thì không.
+        let refresh_label = if self.client_discover_loading { "…" } else { "↻" };
+        let refresh = ui
+            .add_enabled(
+                !self.client_discover_loading,
+                egui::Button::new(refresh_label).min_size(egui::vec2(28.0, 24.0)),
+            )
+            .on_hover_text(if self.client_discover_loading {
+                "Đang cập nhật danh sách client…"
+            } else {
+                "Cập nhật danh sách client"
+            });
+        if refresh.clicked() {
+            self.refresh_clients_manual();
+        }
         if button.clicked() {
             self.client_search.clear();
+            let was_open = ui.memory(|m| m.is_popup_open(popup));
             ui.memory_mut(|m| m.toggle_popup(popup));
+            if !was_open {
+                // clientref-a: mở dropdown -> discover 1 trang không lọc
+                // (gộp known_clients khi Msg::Clients về), throttle 60s.
+                self.discover_clients_on_open();
+            }
         }
         egui::popup::popup_below_widget(ui, popup, &button,
             egui::popup::PopupCloseBehavior::CloseOnClickOutside, |ui| {
@@ -6027,6 +6315,12 @@ impl NhLogsApp {
                         }
                     });
                 });
+                if let Some(err) = &self.client_discover_error {
+                    ui.colored_label(
+                        Color32::from_rgb(0xDC, 0x26, 0x26),
+                        RichText::new(format!("Cập nhật client thất bại: {err}")).size(11.0),
+                    );
+                }
             });
             // dòng tóm tắt (§5)
             match self.mode {

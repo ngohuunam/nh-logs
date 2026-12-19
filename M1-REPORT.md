@@ -1328,3 +1328,64 @@ Release: https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.28
   `results/pagefix-a-render-100rows.png` ("Trang 1/2", "100
   dòng/trang", bảng có dữ liệu) đã tự xem.
 - Không commit/push/bump/tag/release. NOT_VERIFIED: Windows thật.
+
+### Phát hành v0.1.29 (2026-12-18)
+
+Sửa phân trang không tải (pagefix-a/b verdict PASS; gốc trần
+MAX_CONCURRENT_LOADS=2 áp cả Manual), owner duyệt render +
+lệnh cắt 2026-12-18 13:24 +07. Bump một lần 0.1.28→0.1.29,
+CHANGELOG chốt v0.1.29, SPEC version cập nhật. Test local
+142/142, windows-gnu 0 lỗi. Push base
+7e52e29102605a669bc0a51494f363cd4741d511, commit/tag
+375b74d1b5cde040078927e44c61a459018f10f1. CI completed/success.
+Asset nh-logs-v0.1.29-windows-x64.exe 4.289.024 bytes, sha256
+126816dccf1c2e53f757ca6f930c7f3feae1bb2b914ceee6d755d273826eefe2.
+Release: https://github.com/ngohuunam/nh-logs/releases/tag/v0.1.29
+
+## 53. Dropdown Client tự cập nhật (clientref-a + clientref-b, chưa phát hành)
+
+- Bối cảnh: owner báo 2026-12-19 08:19 +07 có client mới mà dropdown
+  Client không có. Gốc: `discover_clients` (F6 perffix-g) chỉ chạy khi
+  `known_clients` trống; `note_clients` chỉ nạp từ trang log đã tải;
+  `handle_sse` không ghi client từ payload SSE.
+- Sửa: (1) mọi `request_logged` gọi `note_clients(item.client_id,
+  item.client_label)` ngay sau `normalize_with_bundle`, trước mọi xét
+  tab/lọc — client mới vào dropdown tức thì, 0 API thêm; (2) mở
+  dropdown Client (`render_client_filter` khi popup vừa mở) gọi
+  `discover_clients_on_open` — bắn một trang Requests không lọc client
+  (`client_discover_query`: page 1, page_size 200, mặc định không lọc)
+  ở thread nền, gộp qua `Msg::Clients` → `note_clients`; throttle
+  `CLIENT_DISCOVER_THROTTLE = 60s` (`take_client_discover_slot`), không
+  chặn UI; không áp điều kiện `known_clients` trống. Đường khởi động
+  `discover_clients` giữ nguyên F6 (chỉ chạy khi
+  `startup_discover_needed` tức `known_clients` trống). Không gọi
+  `/api/clients`.
+- Test: thêm 3 test trong `client_refresh_tests` — SSE client mới vào
+  `known_clients` khi tab lọc chỉ client cũ + gộp không nhân đôi/cập
+  nhật nhãn đúng; throttle 60s (0/30/59/60/61s) và đường dropdown vẫn
+  chạy khi `known_clients` không trống; query discover không lọc page
+  200 + F6 chỉ khi trống. `cargo test --release` 145/145 PASS (142 cũ
+  + 3 mới).
+- Render Xvfb 1600×1000 + bản stub cục bộ trong scratch (SSE
+  `request_logged` phát `client_id=mcp-new-sse`,
+  `client_label=Client Mới SSE`; trang requests không chứa client này;
+  config `known_clients` chỉ có `claude-code`) — app LIVE nhận SSE rồi
+  mở dropdown Client hiện cả `Claude Code` và `Client Mới SSE`; ảnh
+  `results/clientref-a-render-dropdown-sse.png` đã tự xem. Config lưu
+  xuống đĩa có `mcp-new-sse` xác nhận SSE ghi ngay.
+- Bổ sung clientref-b (owner 2026-12-19 08:29 +07): thêm nút icon
+  refresh `↻` (Inter có U+21BB, thiếu `⟳`) ngay cạnh dropdown Client
+  trong Bộ lọc nâng cao, tooltip “Cập nhật danh sách client”. Bấm:
+  `refresh_clients_manual` → `prepare_client_discover(now, force=true)`
+  bỏ throttle 60 giây và ghi mốc mới, dùng lại `spawn_client_discover`
+  (page 1, `page_size=200`, không lọc, không gọi `/api/clients`); nút
+  disable + đổi nhãn `…` tới khi `Msg::Clients` về; lỗi discover (kể cả
+  lỗi tạo API client) gửi về qua `Msg::Clients(Err)` và hiện ngắn gọn
+  dưới bộ lọc nâng cao. Thêm test
+  `manual_refresh_bypasses_throttle_and_loading_state_toggles` khóa bấm
+  tay bỏ throttle, chặn khi đang tải, loading bật/tắt, `Ok` gộp client,
+  `Err` giữ lỗi. `cargo test --release` 146/146 PASS; render Xvfb + stub
+  thấy nút refresh cạnh dropdown và dropdown mở có client — ảnh
+  `results/clientref-b-render-refresh.png` đã tự xem.
+- Không commit/push/bump/tag/release. NOT_VERIFIED: Windows thật,
+  daemon thật.

@@ -9,6 +9,44 @@ Quy ước: phiên bản tăng đúng một lần cho mỗi đợt phát hành, 
 điểm đẩy code; commit, push, tag và mục CHANGELOG đi trong một luồng.
 Không bản phát hành nào thiếu mục CHANGELOG tương ứng.
 
+## v0.1.30 — 2026-12-19
+
+### Dropdown Client tự cập nhật (clientref-a)
+
+- Sự kiện SSE `request_logged` ghi nhớ ngay client (id + nhãn) vào
+  `known_clients` kể cả khi tab đang lọc không khớp — client mới vào
+  dropdown tức thì, 0 API thêm.
+- Mở dropdown Client tự discover một trang Requests không lọc client
+  (`page=1`, `page_size=200` như F6), gộp vào `known_clients`; throttle
+  tối đa 1 lần/60 giây, chạy nền không chặn UI; bỏ điều kiện
+  chỉ-khi-trống cho đường này, đường khởi động F6 giữ nguyên. Không
+  gọi `/api/clients`.
+- Thêm 3 test khóa hai đường + throttle (SSE ghi client kể cả tab lọc
+  không khớp + gộp không nhân đôi; throttle 60 giây và đường dropdown
+  không phụ thuộc `known_clients`; query discover không lọc 200 hàng +
+  F6 chỉ khi trống). `cargo test --release` 145/145 PASS. Render Xvfb
+  + stub phát SSE client mới: dropdown hiện `Client Mới SSE` (ảnh
+  `results/clientref-a-render-dropdown-sse.png`, đã tự xem). Chưa
+  commit/push/bump/tag/release; NOT_VERIFIED: Windows thật, daemon thật.
+
+### Nút refresh danh sách Client (clientref-b)
+
+- Thêm nút icon refresh (`↻`, Inter có glyph còn `⟳` thiếu; tooltip
+  “Cập nhật danh sách client”) ngay cạnh dropdown Client trong Bộ lọc
+  nâng cao. Bấm là discover ngay, bỏ throttle 60 giây của đường mở
+  dropdown (dùng lại đường discover clientref-a: một trang Requests
+  không lọc, page 1, `page_size=200`, gộp qua `Msg::Clients` →
+  `note_clients`; không gọi `/api/clients`), ghi mốc mới cho throttle
+  tự động.
+- Trong lúc chờ `Msg::Clients` nút bị disable và đổi nhãn `…`; về thì
+  bật lại. Lỗi discover (kể cả lỗi tạo API client) được gửi về qua
+  `Msg::Clients(Err)` và hiện ngắn gọn dưới bộ lọc nâng cao, không nuốt
+  im lặng.
+- Thêm test `manual_refresh_bypasses_throttle_and_loading_state_toggles`:
+  bấm tay bỏ throttle 60 giây, đang tải thì chặn lượt mới, trạng thái
+  tải bật/tắt, `Ok` gộp client mới, `Err` giữ lỗi hiển thị. Chưa
+  commit/push/bump/tag/release; NOT_VERIFIED: Windows thật, daemon thật.
+
 ## v0.1.29 — 2026-12-18
 
 ### Sửa phân trang không tải khi có tải nền chạy dở
